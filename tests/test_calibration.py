@@ -42,6 +42,7 @@ def test_calibration() -> None:
         pass
 
     cfg = load_config()
+    assert isinstance(cfg.get("camera_source"), str) and cfg["camera_source"]
     dummy = np.zeros((1080, 1920, 3), dtype=np.uint8)
     out = undistort_and_resize(dummy, cfg)
     assert (out.shape[1], out.shape[0]) == tuple(cfg["frame_size"])

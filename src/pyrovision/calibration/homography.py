@@ -106,14 +106,14 @@ def open_source(source: str, cfg: dict):
     return None, undistort_and_resize(raw, cfg)
 
 
-def calibrate_floor_interactive(source: str, cfg_path: Path = DEFAULT_CONFIG) -> None:
+def calibrate_floor_interactive(source: str | None = None, cfg_path: Path = DEFAULT_CONFIG) -> None:
     """Mở giao diện hiệu chuẩn mặt phẳng sàn (chế độ chọn điểm mốc)."""
     from .ui import run_calibration_ui
 
     run_calibration_ui(source, cfg_path, initial_mode="calibrate")
 
 
-def verify_homography_interactive(source: str, cfg_path: Path = DEFAULT_CONFIG) -> None:
+def verify_homography_interactive(source: str | None = None, cfg_path: Path = DEFAULT_CONFIG) -> None:
     """Mở giao diện hiệu chuẩn mặt phẳng sàn (chế độ kiểm tra trực quan)."""
     from .ui import run_calibration_ui
 

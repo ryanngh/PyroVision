@@ -138,18 +138,18 @@ class CalibrationApp:
 
     def __init__(
         self,
-        source: str,
+        source: str | None = None,
         cfg_path: Path = DEFAULT_CONFIG,
         initial_mode: str = "calibrate",
     ):
-        self.source = source
         self.cfg_path = Path(cfg_path)
         self.cfg = load_config(self.cfg_path)
+        self.source = str(source) if source is not None else str(self.cfg.get("camera_source") or "0")
         self.world_pts: list[list[float]] = self.cfg["world_pts_cm"]
         self.n_pts = len(self.world_pts)
         self.frame_w, self.frame_h = int(self.cfg["frame_size"][0]), int(self.cfg["frame_size"][1])
 
-        self.reader = _CameraReader(source, self.cfg)
+        self.reader = _CameraReader(self.source, self.cfg)
         self.frame_base: np.ndarray | None = self.reader.get_frame()
 
         self.saved_H: np.ndarray | None = (
@@ -1102,6 +1102,7 @@ class CalibrationApp:
     def _save_calibration(self) -> None:
         if self.preview_H is None or len(self.clicks) != self.n_pts:
             return
+        self.cfg["camera_source"] = self.source
         self.cfg["img_pts_px"] = self.clicks
         self.cfg["homography"] = self.preview_H.tolist()
         save_config(self.cfg, self.cfg_path)
@@ -1485,7 +1486,7 @@ class CalibrationApp:
 
 
 def run_calibration_ui(
-    source: str,
+    source: str | None = None,
     cfg_path: Path = DEFAULT_CONFIG,
     initial_mode: str = "calibrate",
 ) -> None:

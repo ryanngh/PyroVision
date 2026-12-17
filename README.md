@@ -9,7 +9,7 @@ Hệ thống giám sát, phát hiện và định vị chân đám cháy trên m
 ```text
 PyroVision/
 ├── configs/
-│   └── config.json                      # Thông số khung hình, kích thước vùng sàn (cm), tọa độ Camera/Pan-Tilt & ma trận Homography
+│   └── config.json                      # Nguồn camera (`camera_source`), khung hình, vùng sàn (cm), vị trí thiết bị & ma trận Homography
 ├── docs/
 │   └── homography_chi_tiet.md           # Giải thích toán học Homography (DLT, SVD, RANSAC, Bird's-Eye View) & Q&A bảo vệ
 ├── scripts/
@@ -45,7 +45,7 @@ PyroVision/
 ### Cài đặt thư viện
 
 ```bash
-git clone <url-repo-cua-ban>
+git clone https://github.com/ryanngh/PyroVision
 cd PyroVision
 python -m pip install -r requirements.txt
 ```
@@ -63,7 +63,8 @@ python scripts/calibrate.py
 - Đợi khoảng 2–3 giây để luồng camera hiển thị.
 - Chuyển sang tab **Thông số** nếu cần đổi kích thước vùng sàn (`Rộng X`, `Sâu Y`, `Gốc X₀, Y₀`) hoặc nhập tọa độ đo thước của **Camera** và **Pan-Tilt**, sau đó bấm **Áp dụng & lưu**.
 - Ở tab **Hiệu chuẩn**, bấm **`Space`** để tạm dừng hình (nếu cần), nhấp lần lượt 4 góc theo thứ tự **`P1 (dưới-trái) → P2 (dưới-phải) → P3 (trên-phải) → P4 (trên-trái)`**.
-- Kiểm tra bản đồ **Góc nhìn từ trên xuống** ở cột phải rồi bấm **Lưu cấu hình** (hoặc **`Enter`**) để ghi ma trận `homography` vào `configs/config.json`.
+- Kiểm tra bản đồ **Góc nhìn từ trên xuống** ở cột phải rồi bấm **Lưu cấu hình** (hoặc **`Enter`**) để ghi `camera_source`, tọa độ điểm mốc và ma trận `homography` vào `configs/config.json`.
+- Lần sau chạy không kèm `--source`, chương trình tự dùng lại `camera_source` đã lưu trong `configs/config.json` (nếu bỏ trống sẽ lấy camera mặc định `0`).
 
 ### 2. Kiểm tra trực quan Homography & Góc nhìn từ trên xuống
 
@@ -85,14 +86,14 @@ python scripts/calibrate.py --source floor.jpg    # Ảnh chụp mặt sàn có 
 
 ### Phím tắt trong giao diện
 
-| Phím | Chức năng |
-| :---: | :--- |
-| `Space` | Tạm dừng / tiếp tục luồng camera trực tiếp |
-| `F` | Phóng to / thu nhỏ **Góc nhìn từ trên xuống** |
-| `R` | Chọn lại 4 điểm mốc (ở tab *Hiệu chuẩn*) |
-| `Enter` | Lưu cấu hình (tab *Hiệu chuẩn*) / Áp dụng (tab *Thông số*) |
-| `C` | Xóa các điểm kiểm tra đã ghim (ở tab *Kiểm tra*) |
-| `Q` / `Esc` | Đóng cửa sổ |
+|    Phím     | Chức năng                                                  |
+| :---------: | :--------------------------------------------------------- |
+|   `Space`   | Tạm dừng / tiếp tục luồng camera trực tiếp                 |
+|     `F`     | Phóng to / thu nhỏ **Góc nhìn từ trên xuống**              |
+|     `R`     | Chọn lại 4 điểm mốc (ở tab _Hiệu chuẩn_)                   |
+|   `Enter`   | Lưu cấu hình (tab _Hiệu chuẩn_) / Áp dụng (tab _Thông số_) |
+|     `C`     | Xóa các điểm kiểm tra đã ghim (ở tab _Kiểm tra_)           |
+| `Q` / `Esc` | Đóng cửa sổ                                                |
 
 ---
 
