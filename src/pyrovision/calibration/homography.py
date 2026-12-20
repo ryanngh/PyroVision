@@ -5,7 +5,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from pyrovision.camera import open_camera, undistort_and_resize
+from pyrovision.camera import open_camera, resize_frame
 from pyrovision.config import DEFAULT_CONFIG
 
 
@@ -56,7 +56,7 @@ def build_bev_transform(
     world_pts_cm: list[list[float]],
     H: np.ndarray,
     size_px: int = 288,
-    pad_px: int = 28,
+    pad_px: int | tuple[int, int, int, int] = 28,
     height_px: int | None = None,
 ) -> dict:
     """Tạo ma trận warpPerspective và hàm đổi tọa độ cho góc nhìn từ trên xuống (Y hướng lên)."""
@@ -67,11 +67,15 @@ def build_bev_transform(
     x1, y1 = float(wpts[:, 0].max()), float(wpts[:, 1].max())
     span_x, span_y = max(x1 - x0, 1.0), max(y1 - y0, 1.0)
 
-    inner_w = max(w_px - 2 * pad_px, 16)
-    inner_h = max(h_px - 2 * pad_px, 16)
+    if isinstance(pad_px, tuple):
+        pad_l, pad_t, pad_r, pad_b = pad_px
+    else:
+        pad_l = pad_t = pad_r = pad_b = int(pad_px)
+    inner_w = max(w_px - pad_l - pad_r, 16)
+    inner_h = max(h_px - pad_t - pad_b, 16)
     scale = min(inner_w / span_x, inner_h / span_y)
-    ox = (w_px - span_x * scale) / 2.0
-    oy = (h_px - span_y * scale) / 2.0
+    ox = pad_l + (inner_w - span_x * scale) / 2.0
+    oy = pad_t + (inner_h - span_y * scale) / 2.0
 
     T_bev = np.array(
         [[scale, 0.0, ox - scale * x0], [0.0, -scale, oy + scale * y1], [0.0, 0.0, 1.0]],
@@ -103,7 +107,7 @@ def open_source(source: str, cfg: dict):
     raw = cv2.imread(source)
     if raw is None:
         raise FileNotFoundError(f"Không mở được tệp ảnh: {source}")
-    return None, undistort_and_resize(raw, cfg)
+    return None, resize_frame(raw, cfg)
 
 
 def calibrate_floor_interactive(source: str | None = None, cfg_path: Path = DEFAULT_CONFIG) -> None:

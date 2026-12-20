@@ -9,7 +9,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from pyrovision.calibration import build_bev_transform, build_rect_world_pts, compute_homography, pixel_to_world
-from pyrovision.camera import undistort_and_resize
+from pyrovision.camera import resize_frame
 from pyrovision.config import load_config
 
 
@@ -35,6 +35,12 @@ def test_calibration() -> None:
     wx, wy = bev["bev_to_world"](bx, by)
     assert np.allclose([wx, wy], [25.0, 25.0], atol=1e-6), f"BEV đổi ngược lệch: {(wx, wy)}"
 
+    bev_asym = build_bev_transform(world, H_est, size_px=356, pad_px=(44, 24, 16, 40), height_px=260)
+    assert bev_asym["size"] == (356, 260)
+    abx, aby = bev_asym["world_to_bev"](25.0, 25.0)
+    awx, awy = bev_asym["bev_to_world"](abx, aby)
+    assert np.allclose([awx, awy], [25.0, 25.0], atol=1e-6), f"BEV lề bất đối xứng lệch: {(awx, awy)}"
+
     try:
         compute_homography(img_pts[:3], world[:3])
         raise AssertionError("Phải báo lỗi khi số điểm < 4")
@@ -44,7 +50,7 @@ def test_calibration() -> None:
     cfg = load_config()
     assert isinstance(cfg.get("camera_source"), str) and cfg["camera_source"]
     dummy = np.zeros((1080, 1920, 3), dtype=np.uint8)
-    out = undistort_and_resize(dummy, cfg)
+    out = resize_frame(dummy, cfg)
     assert (out.shape[1], out.shape[0]) == tuple(cfg["frame_size"])
     print("Calibration tests PASSED.")
 

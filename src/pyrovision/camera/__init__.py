@@ -1,3 +1,3 @@
-from .capture import SONY_DEVICE, FFmpegCamera, open_camera, undistort_and_resize
+from .capture import SONY_DEVICE, FFmpegCamera, open_camera, preprocess_frame, resize_frame
 
-__all__ = ["SONY_DEVICE", "FFmpegCamera", "open_camera", "undistort_and_resize"]
+__all__ = ["SONY_DEVICE", "FFmpegCamera", "open_camera", "preprocess_frame", "resize_frame"]

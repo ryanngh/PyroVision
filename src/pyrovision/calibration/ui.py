@@ -1,4 +1,4 @@
-"""Giao diện hiệu chuẩn mặt phẳng sàn và kiểm tra Homography trực quan cho PyroVision."""
+"""Giao diện hiệu chuẩn mặt phẳng sàn, kiểm tra Homography và tiền xử lý ảnh cho PyroVision."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
-from pyrovision.camera import undistort_and_resize
+from pyrovision.camera import preprocess_frame, resize_frame
 from pyrovision.config import DEFAULT_CONFIG, load_config, save_config
 
 from .homography import (
@@ -30,6 +30,7 @@ BG_CARD = "#19191b"
 BG_SUB = "#161618"
 BG_RAISED = "#232325"
 BG_HOVER = "#2d2d31"
+BG_RAIL_ACTIVE = "#221915"
 BORDER = "#29292e"
 BORDER_STRONG = "#36363d"
 
@@ -52,10 +53,13 @@ BGR_GRID = (60, 146, 251)         # #fb923c
 FONT_UI = "Segoe UI"
 FONT_MONO = "Consolas"
 
-CAM_DISP_W, CAM_DISP_H = 896, 504
+CAM_DISP_W, CAM_DISP_H = 864, 486
+STAGE_H = 504
 CAM_MINI_W, CAM_MINI_H = 336, 189
-BEV_SIZE, BEV_PAD = 288, 28
-BEV_LARGE_W, BEV_LARGE_H, BEV_LARGE_PAD = CAM_DISP_W, CAM_DISP_H, 44
+BEV_W, BEV_H = 356, 260
+BEV_PAD = (44, 24, 16, 40)
+BEV_LARGE_W, BEV_LARGE_H = CAM_DISP_W, STAGE_H
+BEV_LARGE_PAD = (68, 38, 28, 56)
 
 
 def _grid_step(span: float) -> float:
@@ -118,7 +122,7 @@ class _CameraReader:
         while self._running and self.cap is not None:
             ok, raw = self.cap.read()
             if ok and raw is not None:
-                frame = undistort_and_resize(raw, self.cfg)
+                frame = resize_frame(raw, self.cfg)
                 with self._lock:
                     self._latest = frame
 
@@ -134,7 +138,7 @@ class _CameraReader:
 
 
 class CalibrationApp:
-    """Cửa sổ hợp nhất hiệu chuẩn 4 điểm mốc và kiểm tra góc nhìn từ trên xuống."""
+    """Cửa sổ hợp nhất hiệu chuẩn 4 điểm mốc, kiểm tra tọa độ, tiền xử lý và cấu hình."""
 
     def __init__(
         self,
@@ -162,6 +166,11 @@ class CalibrationApp:
 
         self.mode = "verify" if (initial_mode == "verify" and self.saved_H is not None) else "calibrate"
         self.bev_expanded = False
+        self.prep_view = "wipe"  # "wipe" | "blur" | "raw"
+        self.wipe_ratio = 0.5
+        self.blur_ksize = int(self.cfg.get("blur_ksize", 5))
+        self.blur_sigma = float(self.cfg.get("blur_sigma", 0.0))
+
         self.paused = False
         self.clicks: list[list[float]] = []
         self.pins_cm: list[tuple[float, float]] = []
@@ -170,6 +179,7 @@ class CalibrationApp:
 
         self._cam_photo: ImageTk.PhotoImage | None = None
         self._bev_photo: ImageTk.PhotoImage | None = None
+        self._prep_photo: ImageTk.PhotoImage | None = None
         self._closed = False
 
         self.root = tk.Tk()
@@ -180,7 +190,7 @@ class CalibrationApp:
 
         self._build_layout()
         self._bind_events()
-        self._center_window(1304, 720)
+        self._center_window(1348, 720)
         self._switch_mode(self.mode)
         self._set_status(self._initial_status_text())
         self._tick()
@@ -208,54 +218,57 @@ class CalibrationApp:
             return f"Đã nạp cấu hình {rel} · Ma trận Homography sẵn sàng"
         return f"Đã nạp {rel} · Chưa có ma trận Homography"
 
+    def _blur_summary_text(self) -> str:
+        if self.blur_ksize <= 1:
+            return "Tắt lọc"
+        k = self.blur_ksize | 1
+        return f"Gaussian {k}×{k}"
+
     # ------------------------------------------------------------------
-    # Dựng bố cục theo lưới 4px
+    # Dựng bố cục theo lưới 4px (Thanh điều hướng trái + Graphite Dark)
     # ------------------------------------------------------------------
     def _build_layout(self) -> None:
+        # Thanh điều hướng dọc bên trái (72 px)
+        self._build_nav_rail()
+        tk.Frame(self.root, bg=BORDER, width=1).pack(side="left", fill="y")
+
+        # Khung nội dung chính bên phải thanh điều hướng
+        workspace = tk.Frame(self.root, bg=BG_PAGE)
+        workspace.pack(side="left", fill="both", expand=True)
+
         # 1) Thanh tiêu đề trên cùng (56px)
-        header = tk.Frame(self.root, bg=BG_DEEP, height=56)
+        header = tk.Frame(workspace, bg=BG_DEEP, height=56)
         header.pack(fill="x", side="top")
         header.pack_propagate(False)
 
         brand = tk.Frame(header, bg=BG_DEEP)
         brand.pack(side="left", padx=(20, 0), fill="y")
 
-        mark = tk.Canvas(brand, width=18, height=18, bg=BG_DEEP, highlightthickness=0)
-        mark.pack(side="left", pady=19)
-        mark.create_rectangle(2, 2, 16, 16, outline=BORDER_STRONG, width=1)
-        mark.create_line(9, 4, 9, 14, fill=TEXT_MUTED, width=1)
-        mark.create_line(4, 9, 14, 9, fill=TEXT_MUTED, width=1)
-        mark.create_oval(7, 7, 11, 11, fill=ACCENT, outline="")
-
         tk.Label(
             brand, text="PyroVision", bg=BG_DEEP, fg=TEXT_PRIMARY,
             font=(FONT_UI, -15, "bold"),
-        ).pack(side="left", padx=(8, 0))
+        ).pack(side="left")
         tk.Label(
             brand, text="/", bg=BG_DEEP, fg=TEXT_DISABLED,
             font=(FONT_UI, -14),
         ).pack(side="left", padx=8)
-        tk.Label(
+        self.lbl_header_section = tk.Label(
             brand, text="Hiệu chuẩn mặt phẳng sàn", bg=BG_DEEP, fg=TEXT_SECONDARY,
             font=(FONT_UI, -13),
-        ).pack(side="left")
+        )
+        self.lbl_header_section.pack(side="left")
 
-        # Chuyển chế độ ở giữa
-        seg_outer = tk.Frame(header, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
-        seg_outer.place(relx=0.5, rely=0.5, anchor="center")
-
-        self.btn_mode_cal = self._make_segment_button(
-            seg_outer, "Hiệu chuẩn", lambda: self._switch_mode("calibrate")
+        # Bộ chuyển chế độ xem cho mục Tiền xử lý (ẩn ở các mục khác)
+        self.prep_seg_outer = tk.Frame(
+            header, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1
         )
-        self.btn_mode_cal.pack(side="left", padx=(4, 2), pady=4)
-        self.btn_mode_ver = self._make_segment_button(
-            seg_outer, "Kiểm tra", lambda: self._switch_mode("verify")
-        )
-        self.btn_mode_ver.pack(side="left", padx=2, pady=4)
-        self.btn_mode_set = self._make_segment_button(
-            seg_outer, "Thông số", lambda: self._switch_mode("settings")
-        )
-        self.btn_mode_set.pack(side="left", padx=(2, 4), pady=4)
+        self.prep_seg_btns: list[tuple[str, tk.Label]] = []
+        for key, title in (("wipe", "So sánh"), ("blur", "Sau lọc"), ("raw", "Ảnh gốc")):
+            btn = self._make_segment_button(
+                self.prep_seg_outer, title, lambda k=key: self._set_prep_view(k)
+            )
+            btn.pack(side="left", padx=2, pady=4)
+            self.prep_seg_btns.append((key, btn))
 
         # Trạng thái luồng + nút tạm dừng bên phải
         right_hdr = tk.Frame(header, bg=BG_DEEP)
@@ -280,13 +293,13 @@ class CalibrationApp:
             self.status_dot.itemconfig(self._status_oval, fill=TEXT_MUTED)
             self._set_button_enabled(self.btn_pause, False)
 
-        tk.Frame(self.root, bg=BORDER, height=1).pack(fill="x", side="top")
+        tk.Frame(workspace, bg=BORDER, height=1).pack(fill="x", side="top")
 
         # 2) Thanh chân trang (40px) — pack trước body để luôn bám đáy
-        footer = tk.Frame(self.root, bg=BG_DEEP, height=40)
+        footer = tk.Frame(workspace, bg=BG_DEEP, height=40)
         footer.pack(fill="x", side="bottom")
         footer.pack_propagate(False)
-        tk.Frame(self.root, bg=BORDER, height=1).pack(fill="x", side="bottom")
+        tk.Frame(workspace, bg=BORDER, height=1).pack(fill="x", side="bottom")
 
         self.lbl_footer_status = tk.Label(
             footer, text="", bg=BG_DEEP, fg=TEXT_SECONDARY, font=(FONT_UI, -12), anchor="w"
@@ -297,10 +310,10 @@ class CalibrationApp:
         self.keycap_bar.pack(side="right", padx=(0, 20), fill="y")
 
         # 3) Vùng làm việc chính (padding 16px, 2 cột cao bằng nhau 592px)
-        body = tk.Frame(self.root, bg=BG_PAGE)
+        body = tk.Frame(workspace, bg=BG_PAGE)
         body.pack(fill="both", expand=True, padx=16, pady=16)
 
-        # Cột trái: Khung chính (Camera 896×504 hoặc Bird's-Eye phóng to 488×488) (898 × 592)
+        # Cột trái: Khung chính (866 × 592)
         cam_card = tk.Frame(
             body, bg=BG_CARD, width=CAM_DISP_W + 2, height=592,
             highlightbackground=BORDER, highlightthickness=1,
@@ -328,7 +341,7 @@ class CalibrationApp:
         self.lbl_main_meta.pack(side="right", padx=16)
         tk.Frame(cam_card, bg=BORDER, height=1).pack(fill="x")
 
-        self.main_stage = tk.Frame(cam_card, bg=BG_DEEP, width=CAM_DISP_W, height=CAM_DISP_H)
+        self.main_stage = tk.Frame(cam_card, bg=BG_DEEP, width=CAM_DISP_W, height=STAGE_H)
         self.main_stage.pack()
         self.main_stage.pack_propagate(False)
 
@@ -336,11 +349,16 @@ class CalibrationApp:
             self.main_stage, width=CAM_DISP_W, height=CAM_DISP_H, bg=BG_DEEP,
             highlightthickness=0, cursor="crosshair",
         )
-        self.cam_canvas.pack()
+        self.cam_canvas.pack(pady=9)
 
         self.bev_large_canvas = tk.Canvas(
             self.main_stage, width=BEV_LARGE_W, height=BEV_LARGE_H, bg=BG_DEEP,
             highlightthickness=0, cursor="crosshair",
+        )
+
+        self.prep_canvas = tk.Canvas(
+            self.main_stage, width=CAM_DISP_W, height=CAM_DISP_H, bg=BG_DEEP,
+            highlightthickness=0, cursor="sb_h_double_arrow",
         )
 
         tk.Frame(cam_card, bg=BORDER, height=1).pack(fill="x")
@@ -348,22 +366,38 @@ class CalibrationApp:
         cam_meta.pack(fill="x", side="bottom")
         cam_meta.pack_propagate(False)
 
+        # Thanh thông số đáy khung chính (chế độ thường vs tiền xử lý)
+        self.cam_meta_norm = tk.Frame(cam_meta, bg=BG_SUB)
+        self.cam_meta_norm.pack(fill="both", expand=True)
         tk.Label(
-            cam_meta, text="Tọa độ sàn", bg=BG_SUB, fg=TEXT_MUTED, font=(FONT_UI, -12)
+            self.cam_meta_norm, text="Tọa độ sàn", bg=BG_SUB, fg=TEXT_MUTED, font=(FONT_UI, -12)
         ).pack(side="left", padx=(16, 12))
         self.lbl_hover_world = tk.Label(
-            cam_meta, text="X   —      Y   —", bg=BG_SUB, fg=TEXT_PRIMARY,
+            self.cam_meta_norm, text="X   —      Y   —", bg=BG_SUB, fg=TEXT_PRIMARY,
             font=(FONT_MONO, -13), anchor="w",
         )
         self.lbl_hover_world.pack(side="left")
-
         self.lbl_hover_px = tk.Label(
-            cam_meta, text="Điểm ảnh   —", bg=BG_SUB, fg=TEXT_MUTED,
+            self.cam_meta_norm, text="Điểm ảnh   —", bg=BG_SUB, fg=TEXT_MUTED,
             font=(FONT_MONO, -12), anchor="e",
         )
         self.lbl_hover_px.pack(side="right", padx=16)
 
-        # Cột phải: Góc nhìn từ trên xuống + Bảng thao tác (hoặc bảng Thông số) (360 × 592)
+        self.cam_meta_prep = tk.Frame(cam_meta, bg=BG_SUB)
+        tk.Label(
+            self.cam_meta_prep, text="Tiền xử lý", bg=BG_SUB, fg=TEXT_MUTED, font=(FONT_UI, -12)
+        ).pack(side="left", padx=(16, 12))
+        self.lbl_prep_meta_val = tk.Label(
+            self.cam_meta_prep, text="", bg=BG_SUB, fg=PROBE, font=(FONT_MONO, -13), anchor="w"
+        )
+        self.lbl_prep_meta_val.pack(side="left")
+        self.lbl_prep_meta_hint = tk.Label(
+            self.cam_meta_prep, text="Kéo vạch xanh trên ảnh để so sánh trước/sau",
+            bg=BG_SUB, fg=TEXT_MUTED, font=(FONT_UI, -11), anchor="e",
+        )
+        self.lbl_prep_meta_hint.pack(side="right", padx=16)
+
+        # Cột phải: Bản đồ tọa độ sàn + Bảng thao tác (360 × 592)
         side = tk.Frame(body, bg=BG_PAGE, width=360)
         side.pack(side="right", fill="y")
         side.pack_propagate(False)
@@ -371,7 +405,7 @@ class CalibrationApp:
         self.side_main = tk.Frame(side, bg=BG_PAGE, width=360, height=592)
         self.side_main.pack_propagate(False)
 
-        # Thẻ trên: Bird's-Eye View (360 × 352)
+        # Thẻ trên: Bản đồ tọa độ sàn (360 × 352)
         bev_card = tk.Frame(
             self.side_main, bg=BG_CARD, width=360, height=352,
             highlightbackground=BORDER, highlightthickness=1,
@@ -383,7 +417,7 @@ class CalibrationApp:
         bev_hdr.pack(fill="x")
         bev_hdr.pack_propagate(False)
         self.lbl_side_title = tk.Label(
-            bev_hdr, text="Góc nhìn từ trên xuống", bg=BG_CARD, fg=TEXT_PRIMARY,
+            bev_hdr, text="Bản đồ tọa độ sàn", bg=BG_CARD, fg=TEXT_PRIMARY,
             font=(FONT_UI, -13, "bold"),
         )
         self.lbl_side_title.pack(side="left", padx=(16, 0))
@@ -393,7 +427,7 @@ class CalibrationApp:
         self.btn_expand_bev._lbl.configure(font=(FONT_UI, -11))  # type: ignore[attr-defined]
         self.btn_expand_bev.pack(side="right", padx=(0, 12), pady=8)
         self.lbl_bev_span = tk.Label(
-            bev_hdr, text="", bg=BG_CARD, fg=TEXT_MUTED,
+            bev_hdr, text="", bg=BG_CARD, fg=TEXT_SECONDARY,
             font=(FONT_MONO, -11),
         )
         self.lbl_bev_span.pack(side="right", padx=(0, 10))
@@ -403,10 +437,17 @@ class CalibrationApp:
         self.bev_wrap = tk.Frame(bev_card, bg=BG_DEEP)
         self.bev_wrap.pack(fill="both", expand=True)
         self.bev_canvas = tk.Canvas(
-            self.bev_wrap, width=BEV_SIZE, height=BEV_SIZE, bg=BG_DEEP,
+            self.bev_wrap, width=BEV_W, height=BEV_H, bg=BG_DEEP,
             highlightthickness=0, cursor="crosshair",
         )
-        self.bev_canvas.pack(pady=11)
+        self.bev_canvas.pack(pady=0)
+
+        self.bev_hud_sep = tk.Frame(self.bev_wrap, bg=BORDER, height=1)
+        self.bev_hud_sep.pack(fill="x")
+        self.bev_hud = tk.Frame(self.bev_wrap, bg=BG_SUB, height=48)
+        self.bev_hud.pack(fill="x")
+        self.bev_hud.pack_propagate(False)
+        self.lbl_bev_x, self.lbl_bev_y = self._build_bev_hud_cols(self.bev_hud)
 
         self.cam_mini_canvas = tk.Canvas(
             self.bev_wrap, width=CAM_MINI_W, height=CAM_MINI_H, bg=BG_DEEP,
@@ -423,7 +464,111 @@ class CalibrationApp:
 
         self._build_calibrate_panel()
         self._build_verify_panel()
+        self._build_preprocess_column(side)
         self._build_settings_column(side)
+        self._update_bev_hud()
+
+    def _build_nav_rail(self) -> None:
+        rail = tk.Frame(self.root, bg=BG_DEEP, width=72)
+        rail.pack(side="left", fill="y")
+        rail.pack_propagate(False)
+
+        # Ô biểu trưng trên cùng (56 px — thẳng hàng thanh tiêu đề)
+        brand = tk.Frame(rail, bg=BG_DEEP, height=56)
+        brand.pack(fill="x")
+        brand.pack_propagate(False)
+
+        mark = tk.Canvas(brand, width=24, height=24, bg=BG_DEEP, highlightthickness=0)
+        mark.pack(pady=(9, 1))
+        mark.create_rectangle(2, 2, 22, 22, outline=BORDER_STRONG, width=1)
+        mark.create_line(12, 5, 12, 19, fill=TEXT_MUTED, width=1)
+        mark.create_line(5, 12, 19, 12, fill=TEXT_MUTED, width=1)
+        mark.create_oval(9, 9, 15, 15, fill=ACCENT, outline="")
+        tk.Label(
+            brand, text="PV", bg=BG_DEEP, fg=TEXT_PRIMARY, font=(FONT_MONO, -10, "bold")
+        ).pack()
+
+        tk.Frame(rail, bg=BORDER, height=1).pack(fill="x")
+        tk.Frame(rail, bg=BG_DEEP, height=8).pack(fill="x")
+
+        self._rail_btns: dict[str, dict] = {}
+        for key, title in (
+            ("calibrate", "Hiệu chuẩn"),
+            ("verify", "Kiểm tra"),
+            ("preprocess", "Tiền xử lý"),
+            ("settings", "Cấu hình"),
+        ):
+            wrap = tk.Frame(rail, bg=BG_DEEP, height=64, cursor="hand2")
+            wrap.pack(fill="x", pady=2)
+            wrap.pack_propagate(False)
+
+            bar = tk.Frame(wrap, bg=BG_DEEP, width=3)
+            bar.pack(side="left", fill="y")
+
+            inner = tk.Frame(wrap, bg=BG_DEEP, cursor="hand2")
+            inner.pack(side="left", fill="both", expand=True)
+
+            icon = tk.Canvas(inner, width=22, height=22, bg=BG_DEEP, highlightthickness=0, cursor="hand2")
+            icon.pack(pady=(11, 3))
+            lbl = tk.Label(inner, text=title, bg=BG_DEEP, fg=TEXT_MUTED, font=(FONT_UI, -10), cursor="hand2")
+            lbl.pack()
+
+            for w in (wrap, inner, icon, lbl):
+                w.bind("<Button-1>", lambda _e, k=key: self._switch_mode(k))
+                w.bind("<Enter>", lambda _e, k=key: self._on_rail_hover(k, True))
+                w.bind("<Leave>", lambda _e, k=key: self._on_rail_hover(k, False))
+
+            self._rail_btns[key] = {"wrap": wrap, "bar": bar, "inner": inner, "icon": icon, "lbl": lbl}
+            self._draw_rail_icon(icon, key, TEXT_MUTED)
+
+    def _draw_rail_icon(self, canvas: tk.Canvas, key: str, color: str) -> None:
+        canvas.delete("all")
+        if key == "calibrate":
+            canvas.create_rectangle(4, 4, 18, 18, outline=color, width=1)
+            for cx, cy in ((4, 4), (18, 4), (18, 18), (4, 18)):
+                canvas.create_oval(cx - 2, cy - 2, cx + 2, cy + 2, fill=color, outline="")
+        elif key == "verify":
+            canvas.create_oval(4, 4, 18, 18, outline=color, width=2)
+            canvas.create_line(11, 2, 11, 20, fill=color, width=1)
+            canvas.create_line(2, 11, 20, 11, fill=color, width=1)
+        elif key == "preprocess":
+            for y, x_dot in ((6, 8), (11, 15), (16, 10)):
+                canvas.create_line(3, y, 19, y, fill=color, width=1)
+                canvas.create_oval(x_dot - 2, y - 2, x_dot + 2, y + 2, fill=color, outline="")
+        else:
+            canvas.create_oval(6, 6, 16, 16, outline=color, width=2)
+            for x1, y1, x2, y2 in ((11, 2, 11, 5), (11, 17, 11, 20), (2, 11, 5, 11), (17, 11, 20, 11)):
+                canvas.create_line(x1, y1, x2, y2, fill=color, width=2)
+
+    def _on_rail_hover(self, key: str, enter: bool) -> None:
+        if key == self.mode:
+            return
+        bg = BG_CARD if enter else BG_DEEP
+        fg = TEXT_SECONDARY if enter else TEXT_MUTED
+        info = self._rail_btns[key]
+        for w in (info["wrap"], info["inner"], info["icon"], info["lbl"]):
+            w.configure(bg=bg)
+        info["lbl"].configure(fg=fg)
+        self._draw_rail_icon(info["icon"], key, fg)
+
+    def _build_bev_hud_cols(self, parent: tk.Frame) -> tuple[tk.Label, tk.Label]:
+        vals: list[tk.Label] = []
+        for idx, title in enumerate(("TỌA ĐỘ X", "TỌA ĐỘ Y")):
+            if idx > 0:
+                tk.Frame(parent, bg=BORDER, width=1).pack(side="left", fill="y", pady=8)
+            col = tk.Frame(parent, bg=BG_SUB)
+            col.pack(side="left", fill="both", expand=True)
+            tk.Label(
+                col, text=title, bg=BG_SUB, fg=TEXT_MUTED,
+                font=(FONT_UI, -9, "bold"), anchor="center",
+            ).pack(pady=(7, 1))
+            lbl = tk.Label(
+                col, text="—", bg=BG_SUB, fg=TEXT_MUTED,
+                font=(FONT_MONO, -13, "bold"), anchor="center",
+            )
+            lbl.pack()
+            vals.append(lbl)
+        return vals[0], vals[1]
 
     def _build_calibrate_panel(self) -> None:
         self.panel_cal = tk.Frame(self.ctrl_card, bg=BG_CARD)
@@ -501,6 +646,116 @@ class CalibrationApp:
         )
         self.btn_recal.pack(side="right")
 
+    def _build_preprocess_column(self, parent: tk.Widget) -> None:
+        self.side_prep = tk.Frame(parent, bg=BG_PAGE, width=360, height=592)
+        self.side_prep.pack_propagate(False)
+
+        # Thẻ 1: Tham số làm mượt Gaussian (360 × 324)
+        card1 = tk.Frame(
+            self.side_prep, bg=BG_CARD, width=360, height=324,
+            highlightbackground=BORDER, highlightthickness=1,
+        )
+        card1.pack(fill="x")
+        card1.pack_propagate(False)
+
+        hdr1 = tk.Frame(card1, bg=BG_CARD, height=40)
+        hdr1.pack(fill="x")
+        hdr1.pack_propagate(False)
+        tk.Label(
+            hdr1, text="Làm mượt Gaussian", bg=BG_CARD, fg=TEXT_PRIMARY,
+            font=(FONT_UI, -13, "bold"),
+        ).pack(side="left", padx=16)
+        self.lbl_prep_badge = tk.Label(
+            hdr1, text=self._blur_summary_text(), bg=BG_CARD, fg=ACCENT_SOFT, font=(FONT_MONO, -11)
+        )
+        self.lbl_prep_badge.pack(side="right", padx=16)
+        tk.Frame(card1, bg=BORDER, height=1).pack(fill="x")
+
+        body1 = tk.Frame(card1, bg=BG_CARD)
+        body1.pack(fill="both", expand=True, padx=16, pady=14)
+
+        tk.Label(
+            body1, text="Kích thước nhân lọc (Kernel)", bg=BG_CARD, fg=TEXT_SECONDARY,
+            font=(FONT_UI, -12), anchor="w",
+        ).pack(fill="x", pady=(0, 8))
+
+        grid = tk.Frame(body1, bg=BG_CARD)
+        grid.pack(fill="x")
+        self._ksize_btns: dict[int, tk.Label] = {}
+        for idx, (val, label) in enumerate([(0, "Tắt"), (3, "3×3"), (5, "5×5"), (7, "7×7"), (9, "9×9"), (11, "11×11")]):
+            r, c = divmod(idx, 3)
+            btn = tk.Label(
+                grid, text=label, bg=BG_RAISED, fg=TEXT_SECONDARY,
+                font=(FONT_MONO, -12), pady=8, cursor="hand2",
+                highlightbackground=BORDER_STRONG, highlightthickness=1,
+            )
+            btn.grid(row=r, column=c, sticky="ew", padx=(0 if c == 0 else 6, 0), pady=4)
+            btn.bind("<Button-1>", lambda _e, v=val: self._set_blur_ksize(v))
+            self._ksize_btns[val] = btn
+        for c in range(3):
+            grid.columnconfigure(c, weight=1)
+
+        sig_row = tk.Frame(body1, bg=BG_CARD, height=34)
+        sig_row.pack(fill="x", pady=(14, 0))
+        sig_row.pack_propagate(False)
+        tk.Label(
+            sig_row, text="Độ lệch chuẩn σ", bg=BG_CARD, fg=TEXT_SECONDARY, font=(FONT_UI, -12)
+        ).pack(side="left")
+        sig_box, self.ent_sigma = self._make_entry(sig_row, width=96, height=28)
+        sig_box.pack(side="right")
+        self.ent_sigma.bind("<KeyRelease>", lambda _e: self._on_sigma_changed())
+        self.ent_sigma.bind("<Return>", lambda _e: self._save_preprocess())
+
+        tk.Label(
+            body1,
+            text="Đặt σ = 0 để OpenCV tự tính theo kích thước nhân. Kéo vạch xanh trên khung hình để đối chiếu mức khử nhiễu.",
+            bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_UI, -11),
+            wraplength=324, justify="left", anchor="w",
+        ).pack(fill="x", pady=(14, 0))
+
+        # Thẻ 2: Thông số chuẩn hóa & Lưu (360 × 252)
+        card2 = tk.Frame(
+            self.side_prep, bg=BG_CARD, width=360, height=252,
+            highlightbackground=BORDER, highlightthickness=1,
+        )
+        card2.pack(fill="x", pady=(16, 0))
+        card2.pack_propagate(False)
+
+        hdr2 = tk.Frame(card2, bg=BG_CARD, height=40)
+        hdr2.pack(fill="x")
+        hdr2.pack_propagate(False)
+        tk.Label(
+            hdr2, text="Chuẩn hóa & Lưu cấu hình", bg=BG_CARD, fg=TEXT_PRIMARY,
+            font=(FONT_UI, -13, "bold"),
+        ).pack(side="left", padx=16)
+        tk.Frame(card2, bg=BORDER, height=1).pack(fill="x")
+
+        body2 = tk.Frame(card2, bg=BG_CARD)
+        body2.pack(fill="both", expand=True, padx=16, pady=12)
+
+        self.lbl_prep_status_val: tk.Label | None = None
+        for key_txt, val_txt in (
+            ("Kích thước chuẩn", f"{self.frame_w} × {self.frame_h} px"),
+            ("Nội suy thu nhỏ", "INTER_AREA"),
+            ("Nội suy phóng to", "INTER_LINEAR"),
+            ("Bộ lọc hiện tại", self._blur_summary_text()),
+        ):
+            r = tk.Frame(body2, bg=BG_CARD, height=28)
+            r.pack(fill="x", pady=1)
+            r.pack_propagate(False)
+            tk.Label(r, text=key_txt, bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_UI, -12), anchor="w").pack(side="left")
+            lbl_v = tk.Label(r, text=val_txt, bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT_MONO, -12), anchor="e")
+            lbl_v.pack(side="right")
+            if key_txt == "Bộ lọc hiện tại":
+                self.lbl_prep_status_val = lbl_v
+
+        btn_row = tk.Frame(body2, bg=BG_CARD)
+        btn_row.pack(fill="x", side="bottom", pady=(8, 2))
+        self.btn_save_prep = self._make_button(btn_row, "Lưu tham số", self._save_preprocess, primary=True, width=164, height=34)
+        self.btn_save_prep.pack(side="left")
+        self.btn_revert_prep = self._make_button(btn_row, "Khôi phục", self._revert_preprocess, primary=False, width=152, height=34)
+        self.btn_revert_prep.pack(side="right")
+
     def _update_bev_span_label(self) -> None:
         wpts = np.array(self.world_pts, dtype=np.float64)
         span_x = float(wpts[:, 0].max() - wpts[:, 0].min())
@@ -521,7 +776,6 @@ class CalibrationApp:
         ent.pack(fill="both", expand=True, padx=8, pady=4)
         ent.bind("<FocusIn>", lambda _e: wrap.configure(highlightbackground=ACCENT))
         ent.bind("<FocusOut>", lambda _e: wrap.configure(highlightbackground=BORDER_STRONG))
-        ent.bind("<Return>", lambda _e: self._apply_settings())
         return wrap, ent
 
     def _build_settings_column(self, parent: tk.Widget) -> None:
@@ -551,7 +805,6 @@ class CalibrationApp:
         body1 = tk.Frame(card_floor, bg=BG_CARD)
         body1.pack(fill="both", expand=True, padx=16, pady=12)
 
-        # Nhập nhanh hình chữ nhật (Rộng X, Sâu Y, Gốc X0, Gốc Y0)
         row_sz = tk.Frame(body1, bg=BG_CARD, height=30)
         row_sz.pack(fill="x")
         row_sz.pack_propagate(False)
@@ -574,10 +827,10 @@ class CalibrationApp:
 
         for ent in (self.ent_width, self.ent_depth, self.ent_x0, self.ent_y0):
             ent.bind("<KeyRelease>", lambda _e: self._sync_rect_to_pts())
+            ent.bind("<Return>", lambda _e: self._apply_settings())
 
         tk.Frame(body1, bg=BORDER, height=1).pack(fill="x", pady=(12, 10))
 
-        # Bảng tọa độ trực tiếp 4 điểm P1..P4
         pt_hdr = tk.Frame(body1, bg=BG_CARD, height=18)
         pt_hdr.pack(fill="x", pady=(0, 4))
         pt_hdr.pack_propagate(False)
@@ -603,6 +856,8 @@ class CalibrationApp:
             ey_box.pack(side="right")
             ex_box, ex = self._make_entry(prow, width=96, height=26)
             ex_box.pack(side="right", padx=(0, 12))
+            ex.bind("<Return>", lambda _e: self._apply_settings())
+            ey.bind("<Return>", lambda _e: self._apply_settings())
             self.ent_world_pts.append((ex, ey))
 
         # Thẻ 2: Vị trí thiết bị Camera & Pan-Tilt (360 × 256)
@@ -648,8 +903,8 @@ class CalibrationApp:
             for idx in range(3):
                 eb, ent = self._make_entry(drow, width=72, height=28)
                 eb.pack(side="right", padx=(8 if idx < 2 else 0, 0))
+                ent.bind("<Return>", lambda _e: self._apply_settings())
                 entries.append(ent)
-            # Pack side='right' đảo thứ tự hiển thị -> đảo lại để đúng [X, Y, h]
             target.extend(reversed(entries))
 
         tk.Label(
@@ -704,21 +959,21 @@ class CalibrationApp:
             self._set_entry_val(ex, wx)
             self._set_entry_val(ey, wy)
 
-    def _parse_float(self, ent: tk.Entry, label: str) -> float:
+    def _parse_float(self, ent: tk.Entry, name: str) -> float:
         raw = ent.get().strip().replace(",", ".")
         try:
             return float(raw)
         except ValueError as exc:
-            raise ValueError(f"Giá trị không hợp lệ ở mục {label}") from exc
+            raise ValueError(f"Giá trị '{name}' không hợp lệ.") from exc
 
     def _apply_settings(self) -> None:
         try:
             new_world = [
-                [self._parse_float(ex, f"P{i + 1}.X"), self._parse_float(ey, f"P{i + 1}.Y")]
+                [self._parse_float(ex, f"P{i + 1} X"), self._parse_float(ey, f"P{i + 1} Y")]
                 for i, (ex, ey) in enumerate(self.ent_world_pts)
             ]
-            if _polygon_area(new_world) < 1e-3:
-                raise ValueError("4 điểm mốc P1–P4 đang thẳng hàng hoặc diện tích bằng 0")
+            if _polygon_area(new_world) < 1.0:
+                raise ValueError("4 điểm mốc không tạo thành hình chữ nhật/tứ giác hợp lệ.")
             new_cam = [
                 self._parse_float(self.ent_cam_xyz[0], "Camera X"),
                 self._parse_float(self.ent_cam_xyz[1], "Camera Y"),
@@ -761,6 +1016,7 @@ class CalibrationApp:
         self._load_settings_inputs()
         self._refresh_calibrate_panel()
         self._refresh_verify_panel()
+        self._update_bev_hud()
 
         wpts = np.array(new_world, dtype=np.float64)
         sx = float(wpts[:, 0].max() - wpts[:, 0].min())
@@ -857,6 +1113,13 @@ class CalibrationApp:
                 ("C", "Xóa ghim"),
                 ("Q", "Thoát"),
             ]
+        elif self.mode == "preprocess":
+            items = [
+                ("Space", "Tạm dừng"),
+                ("1-3", "Chế độ"),
+                ("Enter", "Lưu"),
+                ("Q", "Thoát"),
+            ]
         else:
             items = [("Enter", "Áp dụng"), ("Esc", "Thoát")]
 
@@ -888,11 +1151,14 @@ class CalibrationApp:
             return handler
 
         self.root.bind("<space>", guard(self._toggle_pause))
-        self.root.bind("<f>", guard(lambda: self._toggle_bev_expand() if self.mode != "settings" else None))
-        self.root.bind("<F>", guard(lambda: self._toggle_bev_expand() if self.mode != "settings" else None))
+        self.root.bind("<f>", guard(lambda: self._toggle_bev_expand() if self.mode in ("calibrate", "verify") else None))
+        self.root.bind("<F>", guard(lambda: self._toggle_bev_expand() if self.mode in ("calibrate", "verify") else None))
+        self.root.bind("<Key-1>", guard(lambda: self._set_prep_view("wipe") if self.mode == "preprocess" else None))
+        self.root.bind("<Key-2>", guard(lambda: self._set_prep_view("blur") if self.mode == "preprocess" else None))
+        self.root.bind("<Key-3>", guard(lambda: self._set_prep_view("raw") if self.mode == "preprocess" else None))
         self.root.bind("<r>", guard(lambda: self._reset_clicks() if self.mode == "calibrate" else None))
         self.root.bind("<R>", guard(lambda: self._reset_clicks() if self.mode == "calibrate" else None))
-        self.root.bind("<Return>", guard(lambda: self._save_calibration() if self.mode == "calibrate" else None))
+        self.root.bind("<Return>", guard(self._on_enter_key))
         self.root.bind("<c>", guard(lambda: self._clear_pins() if self.mode == "verify" else None))
         self.root.bind("<C>", guard(lambda: self._clear_pins() if self.mode == "verify" else None))
         self.root.bind("<q>", guard(self._close))
@@ -908,12 +1174,26 @@ class CalibrationApp:
             canvas.bind("<Button-1>", lambda e, dw=w, dh=h: self._on_cam_click(e, dw, dh))
 
         for canvas, w, h, pd in (
-            (self.bev_canvas, BEV_SIZE, BEV_SIZE, BEV_PAD),
+            (self.bev_canvas, BEV_W, BEV_H, BEV_PAD),
             (self.bev_large_canvas, BEV_LARGE_W, BEV_LARGE_H, BEV_LARGE_PAD),
         ):
             canvas.bind("<Motion>", lambda e, bw=w, bh=h, p=pd: self._on_bev_motion(e, bw, bh, p))
             canvas.bind("<Leave>", self._on_mouse_leave)
             canvas.bind("<Button-1>", lambda e, bw=w, bh=h, p=pd: self._on_bev_click(e, bw, bh, p))
+
+        self.prep_canvas.bind("<Button-1>", self._on_prep_drag)
+        self.prep_canvas.bind("<B1-Motion>", self._on_prep_drag)
+
+    def _on_enter_key(self) -> None:
+        if self.mode == "calibrate":
+            self._save_calibration()
+        elif self.mode == "preprocess":
+            self._save_preprocess()
+
+    def _on_prep_drag(self, event) -> None:
+        if self.prep_view != "wipe":
+            return
+        self.wipe_ratio = min(0.95, max(0.05, float(event.x) / CAM_DISP_W))
 
     def _active_H(self) -> np.ndarray | None:
         if self.mode == "calibrate":
@@ -931,6 +1211,8 @@ class CalibrationApp:
         return fx * (disp_w / self.frame_w), fy * (disp_h / self.frame_h)
 
     def _on_cam_motion(self, event, disp_w: int = CAM_DISP_W, disp_h: int = CAM_DISP_H) -> None:
+        if self.mode == "preprocess":
+            return
         fx, fy = self._disp_to_frame(event.x, event.y, disp_w, disp_h)
         self.hover_cam_px = (fx, fy)
         H = self._active_H()
@@ -938,7 +1220,11 @@ class CalibrationApp:
         self._update_hover_readout()
 
     def _on_bev_motion(
-        self, event, width_px: int = BEV_SIZE, height_px: int = BEV_SIZE, pad_px: int = BEV_PAD
+        self,
+        event,
+        width_px: int = BEV_W,
+        height_px: int = BEV_H,
+        pad_px: int | tuple[int, int, int, int] = BEV_PAD,
     ) -> None:
         H = self._active_H()
         if H is None:
@@ -958,7 +1244,7 @@ class CalibrationApp:
 
     def _on_cam_click(self, event, disp_w: int = CAM_DISP_W, disp_h: int = CAM_DISP_H) -> None:
         self.root.focus_set()
-        if self.mode == "settings":
+        if self.mode in ("settings", "preprocess"):
             return
         fx, fy = self._disp_to_frame(event.x, event.y, disp_w, disp_h)
         if self.mode == "calibrate":
@@ -984,7 +1270,11 @@ class CalibrationApp:
             self._refresh_verify_panel()
 
     def _on_bev_click(
-        self, event, width_px: int = BEV_SIZE, height_px: int = BEV_SIZE, pad_px: int = BEV_PAD
+        self,
+        event,
+        width_px: int = BEV_W,
+        height_px: int = BEV_H,
+        pad_px: int | tuple[int, int, int, int] = BEV_PAD,
     ) -> None:
         self.root.focus_set()
         if self.mode != "verify":
@@ -1006,26 +1296,47 @@ class CalibrationApp:
             self._set_status("Chưa có ma trận Homography — hãy chọn đủ 4 điểm mốc và lưu trước", color=WARNING)
             return
         self.mode = mode
-        for btn, active in (
-            (self.btn_mode_cal, mode == "calibrate"),
-            (self.btn_mode_ver, mode == "verify"),
-            (self.btn_mode_set, mode == "settings"),
-        ):
-            btn.configure(
-                bg=BG_RAISED if active else BG_CARD,
-                fg=TEXT_PRIMARY if active else TEXT_MUTED,
-                font=(FONT_UI, -12, "bold" if active else "normal"),
-                highlightbackground=BORDER_STRONG if active else BG_CARD,
-                highlightthickness=1,
-            )
+
+        # Cập nhật thanh điều hướng bên trái
+        for key, info in self._rail_btns.items():
+            active = key == mode
+            bg = BG_RAIL_ACTIVE if active else BG_DEEP
+            fg = ACCENT if active else TEXT_MUTED
+            info["bar"].configure(bg=ACCENT if active else BG_DEEP)
+            info["wrap"].configure(bg=bg)
+            info["inner"].configure(bg=bg)
+            info["icon"].configure(bg=bg)
+            info["lbl"].configure(bg=bg, fg=fg, font=(FONT_UI, -10, "bold" if active else "normal"))
+            self._draw_rail_icon(info["icon"], key, fg)
+
+        section_titles = {
+            "calibrate": "Hiệu chuẩn mặt phẳng sàn",
+            "verify": "Kiểm tra tọa độ sàn",
+            "preprocess": "Kiểm tra tiền xử lý ảnh",
+            "settings": "Thông số thiết bị & mặt sàn",
+        }
+        self.lbl_header_section.configure(text=section_titles[mode])
+
+        if mode == "preprocess":
+            self.prep_seg_outer.place(relx=0.5, rely=0.5, anchor="center")
+            self._refresh_prep_seg()
+        else:
+            self.prep_seg_outer.place_forget()
 
         self.side_main.pack_forget()
+        self.side_prep.pack_forget()
         self.side_settings.pack_forget()
+
         if mode == "settings":
             self.bev_expanded = False
             self._sync_stage_views()
             self._load_settings_inputs()
             self.side_settings.pack(fill="both", expand=True)
+        elif mode == "preprocess":
+            self.bev_expanded = False
+            self._sync_stage_views()
+            self._refresh_preprocess_panel()
+            self.side_prep.pack(fill="both", expand=True)
         else:
             self.side_main.pack(fill="both", expand=True)
             self.panel_cal.pack_forget()
@@ -1039,8 +1350,83 @@ class CalibrationApp:
             self._sync_stage_views()
         self._render_keycaps()
 
+    def _set_prep_view(self, view: str) -> None:
+        self.prep_view = view
+        self._refresh_prep_seg()
+        hint_map = {
+            "wipe": "Kéo vạch xanh trên ảnh để so sánh trước/sau",
+            "blur": "Đang hiển thị toàn khung hình sau làm mượt Gaussian",
+            "raw": "Đang hiển thị ảnh gốc đã chuẩn hóa kích thước",
+        }
+        self.lbl_prep_meta_hint.configure(text=hint_map[view])
+
+    def _refresh_prep_seg(self) -> None:
+        for key, btn in self.prep_seg_btns:
+            active = key == self.prep_view
+            btn.configure(
+                bg=BG_RAISED if active else BG_CARD,
+                fg=TEXT_PRIMARY if active else TEXT_MUTED,
+                font=(FONT_UI, -12, "bold" if active else "normal"),
+                highlightbackground=BORDER_STRONG if active else BG_CARD,
+                highlightthickness=1,
+            )
+
+    def _set_blur_ksize(self, ksize: int) -> None:
+        self.blur_ksize = ksize
+        self._refresh_preprocess_panel()
+
+    def _on_sigma_changed(self) -> None:
+        try:
+            val = float(self.ent_sigma.get().strip().replace(",", "."))
+            if val >= 0.0:
+                self.blur_sigma = val
+                self._refresh_preprocess_panel()
+        except ValueError:
+            pass
+
+    def _save_preprocess(self) -> None:
+        try:
+            sig = float(self.ent_sigma.get().strip().replace(",", "."))
+            if sig < 0.0:
+                raise ValueError
+        except ValueError:
+            self._set_status("Độ lệch chuẩn σ phải là số không âm", color=NEGATIVE)
+            return
+        self.blur_sigma = sig
+        self.cfg["blur_ksize"] = int(self.blur_ksize)
+        self.cfg["blur_sigma"] = float(self.blur_sigma)
+        save_config(self.cfg, self.cfg_path)
+        self._refresh_preprocess_panel()
+        self._set_status(f"Đã lưu tham số làm mượt ({self._blur_summary_text()}) vào {self.cfg_path.name}", color=POSITIVE)
+
+    def _revert_preprocess(self) -> None:
+        self.blur_ksize = int(self.cfg.get("blur_ksize", 5))
+        self.blur_sigma = float(self.cfg.get("blur_sigma", 0.0))
+        self._refresh_preprocess_panel()
+        self._set_status("Đã khôi phục tham số làm mượt từ config.json")
+
+    def _refresh_preprocess_panel(self) -> None:
+        for val, btn in self._ksize_btns.items():
+            act = val == self.blur_ksize
+            btn.configure(
+                bg=BG_RAISED if act else BG_CARD,
+                fg=ACCENT_SOFT if act else TEXT_SECONDARY,
+                font=(FONT_MONO, -12, "bold" if act else "normal"),
+                highlightbackground=ACCENT if act else BORDER_STRONG,
+            )
+        cur_sig = self.ent_sigma.get().strip()
+        target_sig = _fmt_input(self.blur_sigma)
+        if cur_sig != target_sig and self.root.focus_get() is not self.ent_sigma:
+            self.ent_sigma.delete(0, "end")
+            self.ent_sigma.insert(0, target_sig)
+        summary = self._blur_summary_text()
+        self.lbl_prep_badge.configure(text=summary)
+        self.lbl_prep_meta_val.configure(text=f"{summary}  (σ = {_fmt_input(self.blur_sigma)})")
+        if self.lbl_prep_status_val is not None:
+            self.lbl_prep_status_val.configure(text=summary)
+
     def _toggle_bev_expand(self) -> None:
-        if self.mode == "settings":
+        if self.mode not in ("calibrate", "verify"):
             return
         self.bev_expanded = not self.bev_expanded
         self._sync_stage_views()
@@ -1054,19 +1440,33 @@ class CalibrationApp:
 
         self.cam_canvas.pack_forget()
         self.bev_large_canvas.pack_forget()
+        self.prep_canvas.pack_forget()
         self.bev_canvas.pack_forget()
+        self.bev_hud_sep.pack_forget()
+        self.bev_hud.pack_forget()
         self.cam_mini_canvas.pack_forget()
         self.btn_collapse_bev.pack_forget()
         self.btn_expand_bev.pack_forget()
         self.lbl_main_meta.pack_forget()
         self.lbl_bev_span.pack_forget()
+        self.cam_meta_norm.pack_forget()
+        self.cam_meta_prep.pack_forget()
 
-        if self.bev_expanded and self.mode != "settings":
-            self.lbl_main_title.configure(text="Góc nhìn từ trên xuống")
+        if self.mode == "preprocess":
+            self.lbl_main_title.configure(text=f"{self._source_label()} — Tiền xử lý")
+            self.lbl_main_meta.configure(text=f"{self.frame_w} × {self.frame_h} px")
+            self.lbl_main_meta.pack(side="right", padx=16)
+            self.prep_canvas.pack(pady=9)
+            self.cam_meta_prep.pack(fill="both", expand=True)
+            return
+
+        self.cam_meta_norm.pack(fill="both", expand=True)
+        if self.bev_expanded and self.mode in ("calibrate", "verify"):
+            self.lbl_main_title.configure(text="Bản đồ tọa độ sàn")
             self.lbl_main_meta.configure(text=span_txt)
             self.btn_collapse_bev.pack(side="right", padx=(0, 12), pady=8)
             self.lbl_main_meta.pack(side="right", padx=(0, 12))
-            self.bev_large_canvas.pack()
+            self.bev_large_canvas.pack(pady=0)
 
             self.lbl_side_title.configure(text=self._source_label())
             self.lbl_bev_span.configure(text=f"{self.frame_w} × {self.frame_h}")
@@ -1076,13 +1476,15 @@ class CalibrationApp:
             self.lbl_main_title.configure(text=self._source_label())
             self.lbl_main_meta.configure(text=f"{self.frame_w} × {self.frame_h} px")
             self.lbl_main_meta.pack(side="right", padx=16)
-            self.cam_canvas.pack()
+            self.cam_canvas.pack(pady=9)
 
-            self.lbl_side_title.configure(text="Góc nhìn từ trên xuống")
+            self.lbl_side_title.configure(text="Bản đồ tọa độ sàn")
             self.lbl_bev_span.configure(text=span_txt)
             self.btn_expand_bev.pack(side="right", padx=(0, 12), pady=8)
             self.lbl_bev_span.pack(side="right", padx=(0, 10))
-            self.bev_canvas.pack(pady=11)
+            self.bev_canvas.pack(pady=0)
+            self.bev_hud_sep.pack(fill="x")
+            self.bev_hud.pack(fill="x")
 
     def _toggle_pause(self) -> None:
         if not self.reader.is_live:
@@ -1120,6 +1522,23 @@ class CalibrationApp:
     def _set_status(self, text: str, color: str = TEXT_SECONDARY) -> None:
         self.lbl_footer_status.configure(text=text, fg=color)
 
+    def _active_metric_pt(self) -> tuple[float, float] | None:
+        if self.hover_cm is not None:
+            return self.hover_cm
+        if self.mode == "verify" and self.pins_cm:
+            return self.pins_cm[-1]
+        return None
+
+    def _update_bev_hud(self) -> None:
+        pt = self._active_metric_pt()
+        if pt is None:
+            for lbl in (self.lbl_bev_x, self.lbl_bev_y):
+                lbl.configure(text="—", fg=TEXT_MUTED)
+            return
+        wx, wy = pt
+        self.lbl_bev_x.configure(text=f"{wx:.1f} cm", fg=PROBE)
+        self.lbl_bev_y.configure(text=f"{wy:.1f} cm", fg=PROBE)
+
     def _update_hover_readout(self) -> None:
         if self.hover_cm is not None:
             wx, wy = self.hover_cm
@@ -1131,6 +1550,7 @@ class CalibrationApp:
             self.lbl_hover_px.configure(text=f"Điểm ảnh  {fx:4.0f}, {fy:4.0f} px")
         else:
             self.lbl_hover_px.configure(text="Điểm ảnh   —")
+        self._update_bev_hud()
 
     def _refresh_calibrate_panel(self) -> None:
         picked = len(self.clicks)
@@ -1173,6 +1593,7 @@ class CalibrationApp:
         total = len(self.pins_cm)
         self.lbl_pin_count.configure(text=f"{total} điểm")
         self._set_button_enabled(self.btn_clear_pins, total > 0)
+        self._update_bev_hud()
 
         for child in self.pin_list_frame.winfo_children():
             child.destroy()
@@ -1227,9 +1648,9 @@ class CalibrationApp:
         x0, y0 = float(wpts[:, 0].min()), float(wpts[:, 1].min())
         x1, y1 = float(wpts[:, 0].max()), float(wpts[:, 1].max())
         sx, sy = disp_w / self.frame_w, disp_h / self.frame_h
-
         step_x = _grid_step(max(x1 - x0, 1.0))
         step_y = _grid_step(max(y1 - y0, 1.0))
+
         overlay = bgr.copy()
         for x in np.arange(x0, x1 + 1e-6, step_x):
             pts = project_world_to_pixel([[x, y0], [x, y1]], H_inv)
@@ -1241,7 +1662,7 @@ class CalibrationApp:
             p1 = (int(round(pts[0, 0] * sx)), int(round(pts[0, 1] * sy)))
             p2 = (int(round(pts[1, 0] * sx)), int(round(pts[1, 1] * sy)))
             cv2.line(overlay, p1, p2, BGR_GRID, 1, cv2.LINE_AA)
-        out = cv2.addWeighted(overlay, 0.48, bgr, 0.52, 0)
+        out = cv2.addWeighted(overlay, 0.35, bgr, 0.65, 0)
 
         poly = project_world_to_pixel(self.world_pts, H_inv)
         poly[:, 0] *= sx
@@ -1251,25 +1672,31 @@ class CalibrationApp:
         return out
 
     def _draw_blended_bev(
-        self, raw_bgr: np.ndarray, H: np.ndarray, width_px: int, height_px: int, pad_px: int
+        self,
+        raw_bgr: np.ndarray,
+        H: np.ndarray,
+        width_px: int,
+        height_px: int,
+        pad_px: int | tuple[int, int, int, int],
     ) -> tuple[np.ndarray, dict]:
         bev_info = build_bev_transform(self.world_pts, H, width_px, pad_px, height_px=height_px)
         warped = cv2.warpPerspective(
             raw_bgr, bev_info["M_bev"], (width_px, height_px), borderValue=(15, 15, 16)
         )
+        base = cv2.convertScaleAbs(warped, alpha=0.68, beta=0)
         x0, y0, x1, y1 = bev_info["bounds"]
         w2b = bev_info["world_to_bev"]
 
         step_x = _grid_step(max(x1 - x0, 1.0))
         step_y = _grid_step(max(y1 - y0, 1.0))
-        overlay = warped.copy()
+        overlay = base.copy()
         for x in np.arange(x0, x1 + 1e-6, step_x):
             p1, p2 = w2b(x, y0), w2b(x, y1)
             cv2.line(overlay, (int(round(p1[0])), int(round(p1[1]))), (int(round(p2[0])), int(round(p2[1]))), BGR_GRID, 1, cv2.LINE_AA)
         for y in np.arange(y0, y1 + 1e-6, step_y):
             p1, p2 = w2b(x0, y), w2b(x1, y)
             cv2.line(overlay, (int(round(p1[0])), int(round(p1[1]))), (int(round(p2[0])), int(round(p2[1]))), BGR_GRID, 1, cv2.LINE_AA)
-        out = cv2.addWeighted(overlay, 0.48, warped, 0.52, 0)
+        out = cv2.addWeighted(overlay, 0.44, base, 0.56, 0)
 
         # Che lề thước đo xung quanh vùng sàn bằng nền tối để chữ số trục rõ nét
         poly = np.array([w2b(x, y) for x, y in self.world_pts], dtype=np.float64)
@@ -1307,6 +1734,14 @@ class CalibrationApp:
     def _draw_reticle(self, canvas: tk.Canvas, x: float, y: float, color: str, radius: int = 6) -> None:
         canvas.create_oval(x - radius, y - radius, x + radius, y + radius, outline=color, width=2)
         canvas.create_oval(x - 2, y - 2, x + 2, y + 2, fill=color, outline="")
+
+    def _draw_ruler_pill(
+        self, canvas: tk.Canvas, x: float, y: float, text: str, anchor: str, font_size: int
+    ) -> None:
+        tid = canvas.create_text(x, y, text=text, fill=PROBE, font=(FONT_MONO, font_size, "bold"), anchor=anchor)
+        x1, y1, x2, y2 = canvas.bbox(tid)
+        rect = canvas.create_rectangle(x1 - 4, y1 - 1, x2 + 4, y2 + 1, fill=BG_DEEP, outline=PROBE, width=1)
+        canvas.tag_raise(tid, rect)
 
     def _render_camera_canvas(self, canvas: tk.Canvas, disp_w: int, disp_h: int, compact: bool) -> None:
         canvas.delete("all")
@@ -1381,7 +1816,12 @@ class CalibrationApp:
                 canvas.create_oval(hx - r, hy - r, hx + r, hy + r, outline=TEXT_PRIMARY, width=1)
 
     def _render_bev_canvas(
-        self, canvas: tk.Canvas, width_px: int, height_px: int, pad_px: int, detailed: bool
+        self,
+        canvas: tk.Canvas,
+        width_px: int,
+        height_px: int,
+        pad_px: int | tuple[int, int, int, int],
+        detailed: bool,
     ) -> None:
         canvas.delete("all")
         H = self._active_H()
@@ -1389,7 +1829,7 @@ class CalibrationApp:
             msg = (
                 f"Đang chọn điểm mốc ({len(self.clicks)}/{self.n_pts})"
                 if self.mode == "calibrate" and len(self.clicks) > 0
-                else "Chọn đủ 4 điểm mốc để dựng bản đồ sàn"
+                else "Chọn đủ 4 điểm mốc để dựng bản đồ tọa độ sàn"
             )
             canvas.create_rectangle(1, 1, width_px - 2, height_px - 2, outline=BORDER, width=1)
             canvas.create_text(
@@ -1406,19 +1846,42 @@ class CalibrationApp:
 
         x0, y0, x1, y1 = bev_info["bounds"]
         w2b = bev_info["world_to_bev"]
+        bx0, by_bottom = w2b(x0, y0)
+        bx1, by_top = w2b(x1, y1)
         step_x = _grid_step(max(x1 - x0, 1.0))
         step_y = _grid_step(max(y1 - y0, 1.0))
-        tick_off = 20 if detailed else 14
         tick_font = (FONT_MONO, -11 if detailed else -10)
+        x_lbl_y = by_bottom + (16 if detailed else 13)
+        y_lbl_x = bx0 - (10 if detailed else 7)
+
         for x in np.arange(x0, x1 + 1e-6, step_x):
             bx, by = w2b(x, y0)
-            canvas.create_text(bx, by + tick_off, text=f"{x:.0f}", fill=TEXT_SECONDARY, font=tick_font)
+            canvas.create_line(bx, by, bx, by + 4, fill=BORDER_STRONG, width=1)
+            canvas.create_text(bx, x_lbl_y, text=f"{x:.0f}", fill=TEXT_SECONDARY, font=tick_font)
         for y in np.arange(y0, y1 + 1e-6, step_y):
             bx, by = w2b(x0, y)
-            canvas.create_text(bx - tick_off, by, text=f"{y:.0f}", fill=TEXT_SECONDARY, font=tick_font)
+            canvas.create_line(bx - 4, by, bx, by, fill=BORDER_STRONG, width=1)
+            canvas.create_text(y_lbl_x, by, text=f"{y:.0f}", fill=TEXT_SECONDARY, font=tick_font, anchor="e")
+
+        hdr_y = max(11.0, by_top - 12.0)
+        title_font = (FONT_UI, -11 if detailed else -10, "bold")
+        canvas.create_text(max(8.0, bx0 - 4.0), hdr_y, text="↑ Y (cm)", fill=TEXT_SECONDARY, font=title_font, anchor="w")
+        canvas.create_text(
+            (bx0 + bx1) / 2.0, min(height_px - 8.0, by_bottom + (35.0 if detailed else 28.0)),
+            text="Trục X (cm) →", fill=TEXT_SECONDARY, font=title_font, anchor="center",
+        )
+        scale_txt = (
+            f"1 ô = {_fmt_input(step_x)} cm"
+            if abs(step_x - step_y) < 1e-6
+            else f"1 ô = {_fmt_input(step_x)}×{_fmt_input(step_y)} cm"
+        )
+        sid = canvas.create_text(bx1, hdr_y, text=scale_txt, fill=TEXT_SECONDARY, font=(FONT_MONO, -10), anchor="e")
+        sx1, sy1, sx2, sy2 = canvas.bbox(sid)
+        sbox = canvas.create_rectangle(sx1 - 5, sy1 - 1, sx2 + 5, sy2 + 1, fill=BG_CARD, outline=BORDER, width=1)
+        canvas.tag_raise(sid, sbox)
 
         mx, my = w2b((x0 + x1) / 2.0, (y0 + y1) / 2.0)
-        arm = 8 if detailed else 6
+        arm = 8 if detailed else 5
         canvas.create_line(mx - arm, my, mx + arm, my, fill=ACCENT, width=1)
         canvas.create_line(mx, my - arm, mx, my + arm, fill=ACCENT, width=1)
 
@@ -1427,14 +1890,33 @@ class CalibrationApp:
             bx, by = w2b(wx, wy)
             r = 4 if detailed else 3
             canvas.create_oval(bx - r, by - r, bx + r, by + r, fill=ACCENT, outline=BG_DEEP, width=1)
+            if i == 0:
+                canvas.create_oval(bx - r - 3, by - r - 3, bx + r + 3, by + r + 3, outline=ACCENT_SOFT, width=1)
             is_right = wx >= cx_cm
             is_top = wy >= cy_cm
-            lbl = f"P{i + 1} ({_fmt_input(wx)}, {_fmt_input(wy)})" if detailed else f"P{i + 1}"
-            self._draw_tag(
-                canvas, bx, by, lbl, border_color=ACCENT, fg=ACCENT_SOFT,
-                dx=-10 if is_right else 10, dy=14 if is_top else -14,
-                anchor="e" if is_right else "w",
-            )
+            if detailed:
+                self._draw_tag(
+                    canvas, bx, by, f"P{i + 1} ({_fmt_input(wx)}, {_fmt_input(wy)})",
+                    border_color=ACCENT, fg=ACCENT_SOFT,
+                    dx=-10 if is_right else 10, dy=14 if is_top else -14,
+                    anchor="e" if is_right else "w",
+                )
+            else:
+                canvas.create_text(
+                    bx + (-6 if is_right else 6), by + (10 if is_top else -10),
+                    text=f"P{i + 1}", fill=ACCENT_SOFT, font=(FONT_MONO, -9, "bold"),
+                    anchor="e" if is_right else "w",
+                )
+
+        # Đường gióng tọa độ X/Y
+        target_cm = self._active_metric_pt()
+        if target_cm is not None:
+            tx, ty = w2b(*target_cm)
+            if bx0 - 2 <= tx <= bx1 + 2 and by_top - 2 <= ty <= by_bottom + 2:
+                canvas.create_line(tx, ty, tx, by_bottom, fill=PROBE, dash=(3, 3), width=1)
+                canvas.create_line(tx, ty, bx0, ty, fill=PROBE, dash=(3, 3), width=1)
+            self._draw_ruler_pill(canvas, min(max(tx, bx0), bx1), x_lbl_y, f"{target_cm[0]:.1f}", "center", -10)
+            self._draw_ruler_pill(canvas, y_lbl_x, min(max(ty, by_top), by_bottom), f"{target_cm[1]:.1f}", "e", -10)
 
         if self.mode == "verify":
             for i, (wx, wy) in enumerate(self.pins_cm):
@@ -1448,6 +1930,52 @@ class CalibrationApp:
             if 0 <= bx <= width_px and 0 <= by <= height_px:
                 canvas.create_oval(bx - 6, by - 6, bx + 6, by + 6, outline=BG_DEEP, width=2)
                 canvas.create_oval(bx - 5, by - 5, bx + 5, by + 5, outline=PROBE, width=1)
+                if detailed:
+                    self._draw_tag(
+                        canvas, bx, by, f"({self.hover_cm[0]:.1f}, {self.hover_cm[1]:.1f}) cm",
+                        border_color=PROBE, fg=TEXT_PRIMARY,
+                    )
+
+    def _render_preprocess_canvas(self) -> None:
+        canvas = self.prep_canvas
+        canvas.delete("all")
+        if self.frame_base is None:
+            canvas.create_text(
+                CAM_DISP_W // 2, CAM_DISP_H // 2,
+                text="Đang kết nối camera...", fill=TEXT_SECONDARY, font=(FONT_UI, -13),
+            )
+            return
+
+        prep_cfg = {**self.cfg, "blur_ksize": self.blur_ksize, "blur_sigma": self.blur_sigma}
+        raw_disp = cv2.resize(resize_frame(self.frame_base, prep_cfg), (CAM_DISP_W, CAM_DISP_H), interpolation=cv2.INTER_AREA)
+        blur_disp = cv2.resize(preprocess_frame(self.frame_base, prep_cfg), (CAM_DISP_W, CAM_DISP_H), interpolation=cv2.INTER_AREA)
+
+        if self.prep_view == "raw":
+            comp = raw_disp
+        elif self.prep_view == "blur":
+            comp = blur_disp
+        else:
+            split_x = int(round(self.wipe_ratio * CAM_DISP_W))
+            comp = blur_disp.copy()
+            comp[:, :split_x] = raw_disp[:, :split_x]
+
+        rgb = cv2.cvtColor(comp, cv2.COLOR_BGR2RGB)
+        self._prep_photo = ImageTk.PhotoImage(Image.fromarray(rgb))
+        canvas.create_image(0, 0, image=self._prep_photo, anchor="nw")
+
+        if self.prep_view == "wipe":
+            split_x = int(round(self.wipe_ratio * CAM_DISP_W))
+            canvas.create_line(split_x, 0, split_x, CAM_DISP_H, fill=PROBE, width=2)
+            canvas.create_oval(
+                split_x - 10, CAM_DISP_H // 2 - 10, split_x + 10, CAM_DISP_H // 2 + 10,
+                fill=BG_DEEP, outline=PROBE, width=2,
+            )
+            canvas.create_text(split_x, CAM_DISP_H // 2, text="||", fill=PROBE, font=(FONT_MONO, -10, "bold"))
+            self._draw_tag(canvas, 12, 16, "ẢNH GỐC", border_color=BORDER_STRONG, dx=0, dy=0, anchor="nw")
+            self._draw_tag(
+                canvas, CAM_DISP_W - 12, 16, self._blur_summary_text().upper(),
+                border_color=PROBE, fg=PROBE, dx=0, dy=0, anchor="ne",
+            )
 
     def _render_frame(self) -> None:
         if not self.paused and self.reader.is_live:
@@ -1455,15 +1983,19 @@ class CalibrationApp:
             if latest is not None:
                 self.frame_base = latest
 
-        if self.bev_expanded and self.mode != "settings":
+        if self.mode == "preprocess":
+            self._render_preprocess_canvas()
+            return
+
+        if self.bev_expanded and self.mode in ("calibrate", "verify"):
             self._render_bev_canvas(
                 self.bev_large_canvas, BEV_LARGE_W, BEV_LARGE_H, BEV_LARGE_PAD, detailed=True
             )
             self._render_camera_canvas(self.cam_mini_canvas, CAM_MINI_W, CAM_MINI_H, compact=True)
         else:
             self._render_camera_canvas(self.cam_canvas, CAM_DISP_W, CAM_DISP_H, compact=False)
-            if self.mode != "settings":
-                self._render_bev_canvas(self.bev_canvas, BEV_SIZE, BEV_SIZE, BEV_PAD, detailed=False)
+            if self.mode in ("calibrate", "verify"):
+                self._render_bev_canvas(self.bev_canvas, BEV_W, BEV_H, BEV_PAD, detailed=False)
 
     def _tick(self) -> None:
         if self._closed:
@@ -1490,5 +2022,5 @@ def run_calibration_ui(
     cfg_path: Path = DEFAULT_CONFIG,
     initial_mode: str = "calibrate",
 ) -> None:
-    """Khởi chạy cửa sổ hiệu chuẩn và kiểm tra Homography mặt phẳng sàn."""
+    """Khởi chạy cửa sổ hiệu chuẩn, kiểm tra Homography và tiền xử lý ảnh."""
     CalibrationApp(source=source, cfg_path=cfg_path, initial_mode=initial_mode).run()

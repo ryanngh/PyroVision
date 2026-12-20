@@ -20,7 +20,7 @@ PyroVision/
 │       ├── config.py                    # Đọc/ghi cấu hình JSON (load_config, save_config)
 │       ├── camera/
 │       │   ├── __init__.py
-│       │   └── capture.py               # Thu luồng camera qua FFmpeg DirectShow hoặc OpenCV, khử méo & chuẩn hóa ảnh
+│       │   └── capture.py               # Thu luồng camera qua FFmpeg DirectShow hoặc OpenCV, chuẩn hóa kích thước & làm mượt ảnh
 │       └── calibration/
 │           ├── __init__.py
 │           ├── homography.py            # Tính ma trận Homography, đổi tọa độ pixel <-> sàn (cm) & dựng biến đổi Bird's-Eye View
