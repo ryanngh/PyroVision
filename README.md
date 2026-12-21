@@ -54,46 +54,28 @@ python -m pip install -r requirements.txt
 
 ## Hướng dẫn chạy
 
-### 1. Hiệu chuẩn mặt phẳng sàn (chọn 4 điểm mốc `P1–P4`)
+### 1. Chọn nguồn camera (`--source`)
 
 ```bash
-python scripts/calibrate.py
+python scripts/calibrate.py                         # Dùng lại camera_source đã lưu trong config.json (mặc định 0)
+python scripts/calibrate.py --source 0              # Webcam laptop / camera mặc định
+python scripts/calibrate.py --source 1              # Camera rời / OBS Virtual Camera (thử 0, 1, 2...)
+python scripts/calibrate.py --source sony           # Sony A6400 qua Imaging Edge Webcam (cần FFmpeg)
+python scripts/calibrate.py --source "dshow:<tên>"  # Thiết bị DirectShow khác (cần FFmpeg)
+python scripts/calibrate.py --source test.jpg       # Ảnh tĩnh hoặc file video (ví dụ clip.mp4)
 ```
 
-- Đợi khoảng 2–3 giây để luồng camera hiển thị.
-- Chuyển sang tab **Thông số** nếu cần đổi kích thước vùng sàn (`Rộng X`, `Sâu Y`, `Gốc X₀, Y₀`) hoặc nhập tọa độ đo thước của **Camera** và **Pan-Tilt**, sau đó bấm **Áp dụng & lưu**.
-- Ở tab **Hiệu chuẩn**, bấm **`Space`** để tạm dừng hình (nếu cần), nhấp lần lượt 4 góc theo thứ tự **`P1 (dưới-trái) → P2 (dưới-phải) → P3 (trên-phải) → P4 (trên-trái)`**.
-- Kiểm tra bản đồ **Góc nhìn từ trên xuống** ở cột phải rồi bấm **Lưu cấu hình** (hoặc **`Enter`**) để ghi `camera_source`, tọa độ điểm mốc và ma trận `homography` vào `configs/config.json`.
-- Lần sau chạy không kèm `--source`, chương trình tự dùng lại `camera_source` đã lưu trong `configs/config.json` (nếu bỏ trống sẽ lấy camera mặc định `0`).
+Tùy chọn thêm:
+- `--verify`: mở thẳng chế độ **Kiểm tra** tọa độ.
+- `--config <path>`: chọn file cấu hình khác (mặc định `configs/config.json`).
 
-### 2. Kiểm tra trực quan Homography & Góc nhìn từ trên xuống
+### 2. Bắt đầu nhanh
 
-```bash
-python scripts/calibrate.py --verify
-```
+1. Chạy lệnh trên với `--source` phù hợp (đợi 2–3 giây để lên hình).
+2. Vào **Hiệu chuẩn → Mặt sàn**, chọn lần lượt 4 góc **`P1 (dưới-trái) → P2 (dưới-phải) → P3 (trên-phải) → P4 (trên-trái)`** rồi bấm **Lưu cấu hình** (hoặc **`Enter`**).
+3. Chuyển các tab ở thanh bên trái (`Tổng quan`, `Tiền xử lý`, `Tách lửa`, `Cấu hình`) để kiểm tra và chỉnh tham số; phím tắt hiển thị sẵn ở thanh đáy cửa sổ.
 
-- Rê chuột trên khung Camera hoặc khung **Góc nhìn từ trên xuống** để xem tọa độ sàn `(X, Y) cm` thời gian thực.
-- Nhấp chuột trái để ghim các điểm kiểm tra `M1, M2, ...` và đối chiếu với vị trí đo thước thực tế trên sàn.
-- Bấm nút **Phóng to** (hoặc phím **`F`**) để phóng rộng bản đồ **Góc nhìn từ trên xuống** sang khung chính.
-
-### 3. Chạy với nguồn hình khác (Webcam / OBS / Ảnh tĩnh)
-
-```bash
-python scripts/calibrate.py --source 0            # Webcam / HDMI Capture Card index 0
-python scripts/calibrate.py --source 1 --verify   # OBS Virtual Camera (thử 0 hoặc 1)
-python scripts/calibrate.py --source floor.jpg    # Ảnh chụp mặt sàn có sẵn
-```
-
-### Phím tắt trong giao diện
-
-|    Phím     | Chức năng                                                  |
-| :---------: | :--------------------------------------------------------- |
-|   `Space`   | Tạm dừng / tiếp tục luồng camera trực tiếp                 |
-|     `F`     | Phóng to / thu nhỏ **Góc nhìn từ trên xuống**              |
-|     `R`     | Chọn lại 4 điểm mốc (ở tab _Hiệu chuẩn_)                   |
-|   `Enter`   | Lưu cấu hình (tab _Hiệu chuẩn_) / Áp dụng (tab _Thông số_) |
-|     `C`     | Xóa các điểm kiểm tra đã ghim (ở tab _Kiểm tra_)           |
-| `Q` / `Esc` | Đóng cửa sổ                                                |
+> **Lưu ý:** Nếu đổi kích thước vùng sàn hoặc tọa độ **Camera / Pan-Tilt**, chỉnh ở tab **Cấu hình** rồi bấm **Áp dụng & lưu**.
 
 ---
 

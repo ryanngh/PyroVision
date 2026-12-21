@@ -7,7 +7,10 @@ from .homography import (
     project_world_to_pixel,
     verify_homography_interactive,
 )
-from .ui import run_calibration_ui
+def run_calibration_ui(*args, **kwargs) -> None:
+    from .ui import run_calibration_ui as _run
+
+    return _run(*args, **kwargs)
 
 __all__ = [
     "build_bev_transform",

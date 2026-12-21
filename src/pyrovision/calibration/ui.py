@@ -11,6 +11,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
+from collections import deque
+
 from pyrovision.camera import preprocess_frame, resize_frame
 from pyrovision.config import DEFAULT_CONFIG, load_config, save_config
 
@@ -22,6 +24,124 @@ from .homography import (
     pixel_to_world,
     project_world_to_pixel,
 )
+
+# Tự động nạp module thật khi có; chưa có thì dùng mock tạm ngay trong UI
+try:
+    from pyrovision.detection.fire_mask import DEFAULT_HSV, DEFAULT_MORPH_KSIZE, segment_fire
+    _MOCK_FIRE_MASK = False
+except ImportError:
+    _MOCK_FIRE_MASK = True
+    DEFAULT_HSV = {"h_min": 0, "h_max": 35, "s_min": 120, "v_min": 200}
+    DEFAULT_MORPH_KSIZE = 5
+
+    def segment_fire(frame_bgr: np.ndarray, cfg: dict) -> tuple[np.ndarray, np.ndarray]:
+        h, w = frame_bgr.shape[:2]
+        mask = np.zeros((h, w), dtype=np.uint8)
+        cx, cy = int(0.52 * w), int(0.58 * h)
+        cv2.ellipse(mask, (cx, cy), (22, 32), 0, 0, 360, 255, -1)
+        hsv = mask.copy()
+        for dx, dy in ((-70, -45), (55, -60), (80, 40)):
+            cv2.circle(hsv, (cx + dx, cy + dy), 2, 255, -1)
+        return mask, hsv
+
+try:
+    from pyrovision.detection.tracker import (
+        DEFAULT_CONFIRM_FRAMES,
+        DEFAULT_MEDIAN_WINDOW,
+        DEFAULT_MIN_AREA,
+        FireTracker,
+        find_fire_target,
+    )
+    _MOCK_TRACKER = False
+except ImportError:
+    _MOCK_TRACKER = True
+    DEFAULT_MIN_AREA = 300
+    DEFAULT_MEDIAN_WINDOW = 7
+    DEFAULT_CONFIRM_FRAMES = 3
+
+    def find_fire_target(fire_mask: np.ndarray, min_area: int = DEFAULT_MIN_AREA) -> dict | None:
+        ys, xs = np.nonzero(fire_mask)
+        if len(xs) < min_area:
+            return None
+        x, y = int(xs.min()), int(ys.min())
+        w, h = int(xs.max() - x + 1), int(ys.max() - y + 1)
+        contour = np.array([[[x, y]], [[x + w, y]], [[x + w, y + h]], [[x, y + h]]], dtype=np.int32)
+        return {"bbox": (x, y, w, h), "bottom_pt": (x + w / 2.0, float(y + h)), "area": float(len(xs)), "count": 1, "contour": contour}
+
+    class FireTracker:
+        def __init__(self, window: int = DEFAULT_MEDIAN_WINDOW, confirm_frames: int = DEFAULT_CONFIRM_FRAMES):
+            self.window, self.confirm_frames = max(1, int(window)), max(1, int(confirm_frames))
+            self.streak = 0
+            self.history: deque[tuple[float, float]] = deque(maxlen=self.window)
+
+        def configure(self, window: int, confirm_frames: int) -> None:
+            self.window, self.confirm_frames = max(1, int(window)), max(1, int(confirm_frames))
+            self.history = deque(self.history, maxlen=self.window)
+
+        def reset(self) -> None:
+            self.streak = 0
+            self.history.clear()
+
+        def update(self, raw_pt: tuple[float, float] | None) -> tuple[bool, tuple[float, float] | None]:
+            if raw_pt is None:
+                self.reset()
+                return False, None
+            self.history.append(raw_pt)
+            self.streak += 1
+            return self.streak >= self.confirm_frames, raw_pt
+
+try:
+    from pyrovision.control.localize import localize_fire
+    _MOCK_LOCALIZE = False
+except ImportError:
+    _MOCK_LOCALIZE = True
+
+    def localize_fire(bottom_pt, H, camera_xyz_cm) -> dict:
+        return {"x_cm": 25.0, "y_cm": 25.0, "d_floor_cm": 35.0, "d_3d_cm": 69.5}
+
+try:
+    from pyrovision.control.pantilt import compute_pantilt_angles
+    _MOCK_PANTILT = False
+except ImportError:
+    _MOCK_PANTILT = True
+
+    def compute_pantilt_angles(target_xy_cm, pantilt_xyz_cm, limits_deg=None, z_target_cm: float = 0.0) -> dict:
+        return {"pan_deg": 90.0, "tilt_deg": 60.0, "pan_rel_deg": 0.0, "tilt_rel_deg": -30.0, "d_xy_cm": 25.0, "clamped": False}
+
+try:
+    from pyrovision.control.serial_bridge import SerialBridge, list_serial_ports
+    _MOCK_UART = False
+except ImportError:
+    _MOCK_UART = True
+
+    def list_serial_ports() -> list[str]:
+        return ["MOCK-ESP32"]
+
+    class SerialBridge:
+        def __init__(self, **_kwargs):
+            self._connected = False
+            self.port: str | None = None
+            self.last_payload: str | None = None
+
+        @property
+        def connected(self) -> bool:
+            return self._connected
+
+        def connect(self, port: str, baudrate: int | None = None) -> None:
+            self._connected = True
+            self.port = str(port).strip() or "MOCK-ESP32"
+
+        def send(self, pan_deg: float, tilt_deg: float, fire: bool) -> bool:
+            if not self._connected:
+                return False
+            self.last_payload = f"P{float(pan_deg):.1f},T{float(tilt_deg):.1f},F{1 if fire else 0}\n"
+            return True
+
+        def close(self, send_safe: bool = True, pan_home: float = 90.0, tilt_home: float = 90.0) -> None:
+            if self._connected and send_safe:
+                self.last_payload = f"P{float(pan_home):.1f},T{float(tilt_home):.1f},F0\n"
+            self._connected = False
+            self.port = None
 
 # Bảng màu Graphite Dark (nền trung tính than chì + 1 màu nhấn cam PyroVision)
 BG_DEEP = "#0f0f10"
@@ -44,11 +164,14 @@ ACCENT_SOFT = "#fb923c"
 PROBE = "#38bdf8"
 POSITIVE = "#4cc38a"
 WARNING = "#e5a93c"
+BG_WARN_TINT = "#262014"
 NEGATIVE = "#e5484d"
 
 # Màu BGR tương ứng cho lớp phủ OpenCV (cam hổ phách cho khung & lưới sàn)
 BGR_ACCENT = (22, 115, 249)       # #f97316
 BGR_GRID = (60, 146, 251)         # #fb923c
+BGR_POSITIVE = (138, 195, 76)     # #4cc38a
+BGR_WARNING = (60, 169, 229)      # #e5a93c
 
 FONT_UI = "Segoe UI"
 FONT_MONO = "Consolas"
@@ -164,12 +287,29 @@ class CalibrationApp:
         self.preview_H: np.ndarray | None = None
         self.preview_err: float | None = None
 
-        self.mode = "verify" if (initial_mode == "verify" and self.saved_H is not None) else "calibrate"
+        self.mode = "calibrate"
+        self.cal_sub = "verify" if (initial_mode == "verify" and self.saved_H is not None) else "floor"  # "floor" | "verify"
         self.bev_expanded = False
         self.prep_view = "wipe"  # "wipe" | "blur" | "raw"
+        self._last_pipeline: dict | None = None
         self.wipe_ratio = 0.5
         self.blur_ksize = int(self.cfg.get("blur_ksize", 5))
         self.blur_sigma = float(self.cfg.get("blur_sigma", 0.0))
+        self.fire_view = "overlay"  # "overlay" | "mask" | "hsv"
+        self.hsv: dict[str, int] = {k: int(v) for k, v in {**DEFAULT_HSV, **(self.cfg.get("hsv") or {})}.items()}
+        self.morph_ksize = int(self.cfg.get("morph_ksize", DEFAULT_MORPH_KSIZE))
+        self.min_area = int(self.cfg.get("min_area", DEFAULT_MIN_AREA))
+        self.median_window = int(self.cfg.get("median_window", DEFAULT_MEDIAN_WINDOW))
+        self.confirm_frames = int(self.cfg.get("confirm_frames", DEFAULT_CONFIRM_FRAMES))
+        self.fire_tracker = FireTracker(self.median_window, self.confirm_frames)
+        self.uart = SerialBridge()
+        self.uart_port = ""
+        pan_home, tilt_home = self._uart_home_angles()
+        self._last_cmd_angles = (pan_home, tilt_home)
+        self.ctrl_mode = "auto"  # "auto" | "manual"
+        self.manual_pan = int(round(pan_home))
+        self.manual_tilt = int(round(min(150.0, tilt_home)))
+        self.manual_pump = False
 
         self.paused = False
         self.clicks: list[list[float]] = []
@@ -180,10 +320,15 @@ class CalibrationApp:
         self._cam_photo: ImageTk.PhotoImage | None = None
         self._bev_photo: ImageTk.PhotoImage | None = None
         self._prep_photo: ImageTk.PhotoImage | None = None
+        self._fire_photo: ImageTk.PhotoImage | None = None
         self._closed = False
 
+        self._mock_cv = _MOCK_FIRE_MASK or _MOCK_TRACKER
+        self._mock_geo = _MOCK_LOCALIZE or _MOCK_PANTILT
+        self._mock_uart = _MOCK_UART
+
         self.root = tk.Tk()
-        self.root.title("PyroVision — Hiệu chuẩn mặt phẳng sàn")
+        self.root.title("PyroVision — Giám sát & Định vị đám cháy")
         self.root.configure(bg=BG_PAGE)
         self.root.resizable(False, False)
         _enable_windows_polish(self.root)
@@ -224,6 +369,27 @@ class CalibrationApp:
         k = self.blur_ksize | 1
         return f"Gaussian {k}×{k}"
 
+    def _morph_summary_text(self) -> str:
+        if self.morph_ksize <= 1:
+            return "Tắt"
+        k = self.morph_ksize | 1
+        return f"{k}×{k}"
+
+    def _mock_summary(self) -> list[str]:
+        tags: list[str] = []
+        if self._mock_cv:
+            tags.append("CV")
+        if self._mock_geo:
+            tags.append("GEO")
+        if self._mock_uart:
+            tags.append("UART")
+        return tags
+
+    def _hsv_range_text(self) -> str:
+        h0, h1 = self.hsv["h_min"], self.hsv["h_max"]
+        suffix = " (vòng đỏ)" if h0 > h1 else ""
+        return f"H {h0}–{h1}{suffix}"
+
     # ------------------------------------------------------------------
     # Dựng bố cục theo lưới 4px (Thanh điều hướng trái + Graphite Dark)
     # ------------------------------------------------------------------
@@ -258,7 +424,18 @@ class CalibrationApp:
         )
         self.lbl_header_section.pack(side="left")
 
-        # Bộ chuyển chế độ xem cho mục Tiền xử lý (ẩn ở các mục khác)
+        # Bộ chuyển tab con cho mục Hiệu chuẩn (Mặt sàn / Kiểm tra), Tiền xử lý & Tách lửa/Dashboard
+        self.cal_seg_outer = tk.Frame(
+            header, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1
+        )
+        self.cal_seg_btns: list[tuple[str, tk.Label]] = []
+        for key, title in (("floor", "Mặt sàn"), ("verify", "Kiểm tra")):
+            btn = self._make_segment_button(
+                self.cal_seg_outer, title, lambda k=key: self._set_cal_sub(k)
+            )
+            btn.pack(side="left", padx=2, pady=4)
+            self.cal_seg_btns.append((key, btn))
+
         self.prep_seg_outer = tk.Frame(
             header, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1
         )
@@ -270,9 +447,29 @@ class CalibrationApp:
             btn.pack(side="left", padx=2, pady=4)
             self.prep_seg_btns.append((key, btn))
 
+        self.fire_seg_outer = tk.Frame(
+            header, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1
+        )
+        self.fire_seg_btns: list[tuple[str, tk.Label]] = []
+        for key, title in (("overlay", "Lớp phủ"), ("mask", "Fire Mask"), ("hsv", "HSV thô")):
+            btn = self._make_segment_button(
+                self.fire_seg_outer, title, lambda k=key: self._set_fire_view(k)
+            )
+            btn.pack(side="left", padx=2, pady=4)
+            self.fire_seg_btns.append((key, btn))
+
         # Trạng thái luồng + nút tạm dừng bên phải
         right_hdr = tk.Frame(header, bg=BG_DEEP)
         right_hdr.pack(side="right", padx=(0, 20), fill="y")
+
+        mock_tags = self._mock_summary()
+        if mock_tags:
+            tk.Label(
+                right_hdr,
+                text=f"MÔ PHỎNG: {' · '.join(mock_tags)}",
+                bg=BG_WARN_TINT, fg=WARNING, font=(FONT_MONO, -10, "bold"),
+                padx=8, pady=3, highlightbackground=WARNING, highlightthickness=1,
+            ).pack(side="left", padx=(0, 14), pady=16)
 
         self.status_dot = tk.Canvas(right_hdr, width=10, height=10, bg=BG_DEEP, highlightthickness=0)
         self.status_dot.pack(side="left", padx=(0, 6), pady=23)
@@ -339,6 +536,29 @@ class CalibrationApp:
             font=(FONT_MONO, -12),
         )
         self.lbl_main_meta.pack(side="right", padx=16)
+
+        # Thanh điều khiển UART ESP32 gọn nhẹ (chỉ hiện ở Tổng quan & Tách lửa)
+        self.uart_bar = tk.Frame(cam_hdr, bg=BG_CARD)
+        self.uart_dot = tk.Canvas(self.uart_bar, width=10, height=10, bg=BG_CARD, highlightthickness=0)
+        self.uart_dot.pack(side="left", padx=(0, 6))
+        self._uart_oval = self.uart_dot.create_oval(2, 2, 8, 8, fill=TEXT_MUTED, outline="")
+        tk.Label(
+            self.uart_bar,
+            text="ESP32 · MOCK" if self._mock_uart else "ESP32",
+            bg=BG_CARD,
+            fg=WARNING if self._mock_uart else TEXT_SECONDARY,
+            font=(FONT_UI, -11, "bold"),
+        ).pack(side="left", padx=(0, 8))
+        self.btn_uart_port = self._make_button(
+            self.uart_bar, "Chọn COM ▾", self._pick_uart_port, primary=False, width=104, height=24
+        )
+        self.btn_uart_port._lbl.configure(font=(FONT_MONO, -11))  # type: ignore[attr-defined]
+        self.btn_uart_port.pack(side="left", padx=(0, 6))
+        self.btn_uart_toggle = self._make_button(
+            self.uart_bar, "Kết nối", self._toggle_uart, primary=False, width=76, height=24
+        )
+        self.btn_uart_toggle._lbl.configure(font=(FONT_UI, -11))  # type: ignore[attr-defined]
+        self.btn_uart_toggle.pack(side="left")
         tk.Frame(cam_card, bg=BORDER, height=1).pack(fill="x")
 
         self.main_stage = tk.Frame(cam_card, bg=BG_DEEP, width=CAM_DISP_W, height=STAGE_H)
@@ -359,6 +579,11 @@ class CalibrationApp:
         self.prep_canvas = tk.Canvas(
             self.main_stage, width=CAM_DISP_W, height=CAM_DISP_H, bg=BG_DEEP,
             highlightthickness=0, cursor="sb_h_double_arrow",
+        )
+
+        self.fire_canvas = tk.Canvas(
+            self.main_stage, width=CAM_DISP_W, height=CAM_DISP_H, bg=BG_DEEP,
+            highlightthickness=0, cursor="arrow",
         )
 
         tk.Frame(cam_card, bg=BORDER, height=1).pack(fill="x")
@@ -396,6 +621,20 @@ class CalibrationApp:
             bg=BG_SUB, fg=TEXT_MUTED, font=(FONT_UI, -11), anchor="e",
         )
         self.lbl_prep_meta_hint.pack(side="right", padx=16)
+
+        self.cam_meta_fire = tk.Frame(cam_meta, bg=BG_SUB)
+        tk.Label(
+            self.cam_meta_fire, text="Phân vùng lửa", bg=BG_SUB, fg=TEXT_MUTED, font=(FONT_UI, -12)
+        ).pack(side="left", padx=(16, 12))
+        self.lbl_fire_meta_val = tk.Label(
+            self.cam_meta_fire, text="", bg=BG_SUB, fg=PROBE, font=(FONT_MONO, -13), anchor="w"
+        )
+        self.lbl_fire_meta_val.pack(side="left")
+        self.lbl_fire_pixels = tk.Label(
+            self.cam_meta_fire, text="0 px (0.00%)", bg=BG_SUB, fg=TEXT_MUTED,
+            font=(FONT_MONO, -12), anchor="e",
+        )
+        self.lbl_fire_pixels.pack(side="right", padx=16)
 
         # Cột phải: Bản đồ tọa độ sàn + Bảng thao tác (360 × 592)
         side = tk.Frame(body, bg=BG_PAGE, width=360)
@@ -464,7 +703,9 @@ class CalibrationApp:
 
         self._build_calibrate_panel()
         self._build_verify_panel()
+        self._build_dashboard_column(side)
         self._build_preprocess_column(side)
+        self._build_fire_column(side)
         self._build_settings_column(side)
         self._update_bev_hud()
 
@@ -493,9 +734,10 @@ class CalibrationApp:
 
         self._rail_btns: dict[str, dict] = {}
         for key, title in (
+            ("dashboard", "Tổng quan"),
             ("calibrate", "Hiệu chuẩn"),
-            ("verify", "Kiểm tra"),
             ("preprocess", "Tiền xử lý"),
+            ("fire", "Tách lửa"),
             ("settings", "Cấu hình"),
         ):
             wrap = tk.Frame(rail, bg=BG_DEEP, height=64, cursor="hand2")
@@ -523,7 +765,10 @@ class CalibrationApp:
 
     def _draw_rail_icon(self, canvas: tk.Canvas, key: str, color: str) -> None:
         canvas.delete("all")
-        if key == "calibrate":
+        if key == "dashboard":
+            for x1, y1, x2, y2 in ((3, 3, 10, 10), (12, 3, 19, 10), (3, 12, 10, 19), (12, 12, 19, 19)):
+                canvas.create_rectangle(x1, y1, x2, y2, outline=color, width=1.4)
+        elif key == "calibrate":
             canvas.create_rectangle(4, 4, 18, 18, outline=color, width=1)
             for cx, cy in ((4, 4), (18, 4), (18, 18), (4, 18)):
                 canvas.create_oval(cx - 2, cy - 2, cx + 2, cy + 2, fill=color, outline="")
@@ -535,6 +780,12 @@ class CalibrationApp:
             for y, x_dot in ((6, 8), (11, 15), (16, 10)):
                 canvas.create_line(3, y, 19, y, fill=color, width=1)
                 canvas.create_oval(x_dot - 2, y - 2, x_dot + 2, y + 2, fill=color, outline="")
+        elif key == "fire":
+            canvas.create_polygon(
+                11, 3, 16, 10, 17, 15, 13, 19, 9, 19, 5, 15, 6, 10,
+                outline=color, fill="", width=1.6, smooth=True,
+            )
+            canvas.create_oval(9, 12, 13, 16, outline=color, width=1)
         else:
             canvas.create_oval(6, 6, 16, 16, outline=color, width=2)
             for x1, y1, x2, y2 in ((11, 2, 11, 5), (11, 17, 11, 20), (2, 11, 5, 11), (17, 11, 20, 11)):
@@ -642,7 +893,7 @@ class CalibrationApp:
         self.btn_clear_pins = self._make_button(btn_row, "Xóa điểm ghim", self._clear_pins, primary=False, width=156, height=34)
         self.btn_clear_pins.pack(side="left")
         self.btn_recal = self._make_button(
-            btn_row, "Hiệu chuẩn lại", lambda: self._switch_mode("calibrate"), primary=False, width=160, height=34
+            btn_row, "Hiệu chuẩn lại", lambda: self._set_cal_sub("floor"), primary=False, width=160, height=34
         )
         self.btn_recal.pack(side="right")
 
@@ -755,6 +1006,319 @@ class CalibrationApp:
         self.btn_save_prep.pack(side="left")
         self.btn_revert_prep = self._make_button(btn_row, "Khôi phục", self._revert_preprocess, primary=False, width=152, height=34)
         self.btn_revert_prep.pack(side="right")
+
+    def _make_slider(self, parent: tk.Widget, min_val: int, max_val: int, init_val: int, on_change) -> dict:
+        w, h, pad = 326, 22, 9
+        cv = tk.Canvas(parent, width=w, height=h, bg=BG_CARD, highlightthickness=0, takefocus=1, cursor="hand2")
+        state = {"val": init_val, "focused": False}
+
+        def redraw() -> None:
+            cv.delete("all")
+            cy = h // 2
+            ratio = (state["val"] - min_val) / max(max_val - min_val, 1)
+            tx = pad + ratio * (w - 2 * pad)
+            cv.create_line(pad, cy, w - pad, cy, fill=BG_RAISED, width=4, capstyle="round")
+            if tx > pad:
+                cv.create_line(pad, cy, tx, cy, fill=ACCENT, width=4, capstyle="round")
+            ring = ACCENT if state["focused"] else BORDER_STRONG
+            cv.create_oval(tx - 7, cy - 7, tx + 7, cy + 7, fill=TEXT_PRIMARY, outline=ring, width=2)
+
+        def set_val(val: int, notify: bool = True) -> None:
+            clamped = max(min_val, min(max_val, int(val)))
+            if clamped == state["val"]:
+                return
+            state["val"] = clamped
+            redraw()
+            if notify:
+                on_change(clamped)
+
+        def from_event(event) -> None:
+            cv.focus_set()
+            ratio = (float(event.x) - pad) / max(w - 2 * pad, 1)
+            set_val(round(min_val + ratio * (max_val - min_val)))
+
+        cv.bind("<Button-1>", from_event)
+        cv.bind("<B1-Motion>", from_event)
+        cv.bind("<Left>", lambda e: set_val(state["val"] - (5 if e.state & 0x1 else 1)))
+        cv.bind("<Right>", lambda e: set_val(state["val"] + (5 if e.state & 0x1 else 1)))
+        cv.bind("<FocusIn>", lambda _e: (state.__setitem__("focused", True), redraw()))
+        cv.bind("<FocusOut>", lambda _e: (state.__setitem__("focused", False), redraw()))
+        redraw()
+        return {"canvas": cv, "set": lambda v: set_val(v, notify=False)}
+
+    def _build_fire_column(self, parent: tk.Widget) -> None:
+        self.side_fire = tk.Frame(parent, bg=BG_PAGE, width=360, height=592)
+        self.side_fire.pack_propagate(False)
+
+        # Thẻ 1: Ngưỡng màu HSV (360 × 296)
+        card1 = tk.Frame(
+            self.side_fire, bg=BG_CARD, width=360, height=296,
+            highlightbackground=BORDER, highlightthickness=1,
+        )
+        card1.pack(fill="x")
+        card1.pack_propagate(False)
+
+        hdr1 = tk.Frame(card1, bg=BG_CARD, height=40)
+        hdr1.pack(fill="x")
+        hdr1.pack_propagate(False)
+        tk.Label(
+            hdr1, text="Ngưỡng màu HSV", bg=BG_CARD, fg=TEXT_PRIMARY,
+            font=(FONT_UI, -13, "bold"),
+        ).pack(side="left", padx=16)
+        self.lbl_hsv_badge = tk.Label(
+            hdr1, text=self._hsv_range_text(), bg=BG_CARD, fg=ACCENT_SOFT, font=(FONT_MONO, -11)
+        )
+        self.lbl_hsv_badge.pack(side="right", padx=16)
+        tk.Frame(card1, bg=BORDER, height=1).pack(fill="x")
+
+        body1 = tk.Frame(card1, bg=BG_CARD)
+        body1.pack(fill="both", expand=True, padx=16, pady=8)
+
+        self._hsv_sliders: dict[str, dict] = {}
+        self._hsv_val_lbls: dict[str, tk.Label] = {}
+        for key, label, hi in (
+            ("h_min", "Sắc độ H min", 179),
+            ("h_max", "Sắc độ H max", 179),
+            ("s_min", "Độ bão hòa S min", 255),
+            ("v_min", "Độ sáng V min", 255),
+        ):
+            top = tk.Frame(body1, bg=BG_CARD, height=18)
+            top.pack(fill="x", pady=(4, 1))
+            top.pack_propagate(False)
+            tk.Label(top, text=label, bg=BG_CARD, fg=TEXT_SECONDARY, font=(FONT_UI, -12)).pack(side="left")
+            val_lbl = tk.Label(top, text=str(self.hsv[key]), bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT_MONO, -12))
+            val_lbl.pack(side="right")
+            sl = self._make_slider(body1, 0, hi, self.hsv[key], lambda v, k=key: self._set_hsv_param(k, v))
+            sl["canvas"].pack(fill="x", pady=(0, 2))
+            self._hsv_sliders[key] = sl
+            self._hsv_val_lbls[key] = val_lbl
+
+        tk.Label(
+            body1,
+            text="Đặt H min > H max để bắt cả hai đầu dải đỏ (179→0). Phím ←/→ chỉnh ±1 (Shift ±5).",
+            bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_UI, -11),
+            wraplength=324, justify="left", anchor="w",
+        ).pack(fill="x", pady=(6, 0))
+
+        # Thẻ 2: Hình thái học, lọc contour & điểm đáy (360 × 280)
+        card2 = tk.Frame(
+            self.side_fire, bg=BG_CARD, width=360, height=280,
+            highlightbackground=BORDER, highlightthickness=1,
+        )
+        card2.pack(fill="x", pady=(16, 0))
+        card2.pack_propagate(False)
+
+        hdr2 = tk.Frame(card2, bg=BG_CARD, height=40)
+        hdr2.pack(fill="x")
+        hdr2.pack_propagate(False)
+        tk.Label(
+            hdr2, text="Hình thái học & Điểm đáy", bg=BG_CARD, fg=TEXT_PRIMARY,
+            font=(FONT_UI, -13, "bold"),
+        ).pack(side="left", padx=16)
+        self.lbl_morph_badge = tk.Label(
+            hdr2, text=self._morph_summary_text(), bg=BG_CARD, fg=ACCENT_SOFT, font=(FONT_MONO, -11)
+        )
+        self.lbl_morph_badge.pack(side="right", padx=16)
+        tk.Frame(card2, bg=BORDER, height=1).pack(fill="x")
+
+        body2 = tk.Frame(card2, bg=BG_CARD)
+        body2.pack(fill="both", expand=True, padx=16, pady=10)
+
+        grid = tk.Frame(body2, bg=BG_CARD)
+        grid.pack(fill="x")
+        self._morph_btns: dict[int, tk.Label] = {}
+        for idx, (val, label) in enumerate([(0, "Tắt"), (3, "3×3"), (5, "5×5"), (7, "7×7"), (9, "9×9"), (11, "11×11")]):
+            r, c = divmod(idx, 3)
+            btn = tk.Label(
+                grid, text=label, bg=BG_RAISED, fg=TEXT_SECONDARY,
+                font=(FONT_MONO, -12), pady=4, cursor="hand2",
+                highlightbackground=BORDER_STRONG, highlightthickness=1,
+            )
+            btn.grid(row=r, column=c, sticky="ew", padx=(0 if c == 0 else 6, 0), pady=2)
+            btn.bind("<Button-1>", lambda _e, v=val: self._set_morph_ksize(v))
+            self._morph_btns[val] = btn
+        for c in range(3):
+            grid.columnconfigure(c, weight=1)
+
+        tk.Frame(body2, bg=BORDER, height=1).pack(fill="x", pady=(8, 8))
+
+        r_area = tk.Frame(body2, bg=BG_CARD, height=28)
+        r_area.pack(fill="x")
+        r_area.pack_propagate(False)
+        tk.Label(
+            r_area, text="Diện tích tối thiểu (px²)", bg=BG_CARD, fg=TEXT_SECONDARY, font=(FONT_UI, -12)
+        ).pack(side="left")
+        area_box, self.ent_min_area = self._make_entry(r_area, width=84, height=26)
+        area_box.pack(side="right")
+
+        r_trk = tk.Frame(body2, bg=BG_CARD, height=28)
+        r_trk.pack(fill="x", pady=(6, 0))
+        r_trk.pack_propagate(False)
+        tk.Label(r_trk, text="Median N", bg=BG_CARD, fg=TEXT_SECONDARY, font=(FONT_UI, -12)).pack(side="left")
+        med_box, self.ent_med_win = self._make_entry(r_trk, width=60, height=26)
+        med_box.pack(side="left", padx=(8, 16))
+        tk.Label(r_trk, text="Xác nhận K", bg=BG_CARD, fg=TEXT_SECONDARY, font=(FONT_UI, -12)).pack(side="left")
+        cnf_box, self.ent_confirm = self._make_entry(r_trk, width=60, height=26)
+        cnf_box.pack(side="right")
+
+        for ent in (self.ent_min_area, self.ent_med_win, self.ent_confirm):
+            ent.bind("<KeyRelease>", lambda _e: self._on_track_param_change())
+            ent.bind("<Return>", lambda _e: self._save_fire())
+
+        self.lbl_fire_track_val = tk.Label(
+            body2, text="Trạng thái: Chưa phát hiện", bg=BG_CARD, fg=TEXT_MUTED,
+            font=(FONT_MONO, -11), anchor="w",
+        )
+        self.lbl_fire_track_val.pack(fill="x", pady=(8, 0))
+
+        self.lbl_fire_blur_note = tk.Label(
+            body2, text="", bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_UI, -11), anchor="w"
+        )
+        self.lbl_fire_blur_note.pack(fill="x", pady=(2, 0))
+
+        btn_row = tk.Frame(body2, bg=BG_CARD)
+        btn_row.pack(fill="x", side="bottom", pady=(6, 0))
+        self.btn_save_fire = self._make_button(btn_row, "Lưu tham số", self._save_fire, primary=True, width=164, height=34)
+        self.btn_save_fire.pack(side="left")
+        self.btn_revert_fire = self._make_button(btn_row, "Khôi phục", self._revert_fire, primary=False, width=152, height=34)
+        self.btn_revert_fire.pack(side="right")
+        self._load_fire_inputs()
+
+    def _build_dashboard_column(self, parent: tk.Widget) -> None:
+        self.side_dash = tk.Frame(parent, bg=BG_PAGE, width=360, height=592)
+        self.side_dash.pack_propagate(False)
+
+        # Thẻ 1: Giám sát mục tiêu 2x2 KPI (360 × 176)
+        c1 = tk.Frame(
+            self.side_dash, bg=BG_CARD, width=360, height=176,
+            highlightbackground=BORDER, highlightthickness=1,
+        )
+        c1.pack(fill="x")
+        c1.pack_propagate(False)
+        h1 = tk.Frame(c1, bg=BG_CARD, height=40)
+        h1.pack(fill="x")
+        h1.pack_propagate(False)
+        tk.Label(h1, text="Giám sát mục tiêu", bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT_UI, -13, "bold")).pack(side="left", padx=(16, 6))
+        if self._mock_geo:
+            tk.Label(
+                h1, text="MOCK", bg=BG_WARN_TINT, fg=WARNING, font=(FONT_MONO, -9, "bold"),
+                padx=5, pady=1, highlightbackground=WARNING, highlightthickness=1,
+            ).pack(side="left")
+        self.lbl_dash_state = tk.Label(h1, text="AN TOÀN", bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_MONO, -11, "bold"))
+        self.lbl_dash_state.pack(side="right", padx=16)
+        tk.Frame(c1, bg=BORDER, height=1).pack(fill="x")
+
+        g1 = tk.Frame(c1, bg=BG_CARD)
+        g1.pack(fill="both", expand=True, padx=14, pady=10)
+        self._dash_kpis: dict[str, tk.Label] = {}
+        kpi_defs = (
+            ("xy", "TỌA ĐỘ SÀN (CM)", 0, 0),
+            ("dist", "KHOẢNG CÁCH (DS / 3D)", 0, 1),
+            ("pan", "GÓC PAN", 1, 0),
+            ("tilt", "GÓC TILT", 1, 1),
+        )
+        for key, label, r, c in kpi_defs:
+            tile = tk.Frame(g1, bg=BG_SUB, height=52, highlightbackground=BORDER, highlightthickness=1)
+            tile.grid(row=r, column=c, sticky="nsew", padx=(0 if c == 0 else 4, 4 if c == 0 else 0), pady=(0 if r == 0 else 4, 4 if r == 0 else 0))
+            tile.pack_propagate(False)
+            tk.Label(tile, text=label, bg=BG_SUB, fg=TEXT_MUTED, font=(FONT_UI, -9, "bold"), anchor="w").pack(fill="x", padx=10, pady=(7, 1))
+            val = tk.Label(tile, text="—", bg=BG_SUB, fg=TEXT_PRIMARY, font=(FONT_MONO, -13, "bold"), anchor="w")
+            val.pack(fill="x", padx=10)
+            self._dash_kpis[key] = val
+        g1.columnconfigure(0, weight=1)
+        g1.columnconfigure(1, weight=1)
+        g1.rowconfigure(0, weight=1)
+        g1.rowconfigure(1, weight=1)
+
+        # Thẻ 2: Chế độ & Điều khiển bơm / E-Stop (360 × 176)
+        c2 = tk.Frame(
+            self.side_dash, bg=BG_CARD, width=360, height=176,
+            highlightbackground=BORDER, highlightthickness=1,
+        )
+        c2.pack(fill="x", pady=(16, 0))
+        c2.pack_propagate(False)
+        h2 = tk.Frame(c2, bg=BG_CARD, height=40)
+        h2.pack(fill="x")
+        h2.pack_propagate(False)
+        tk.Label(h2, text="Điều khiển chấp hành", bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT_UI, -13, "bold")).pack(side="left", padx=16)
+        self.lbl_dash_mode_badge = tk.Label(h2, text="TỰ ĐỘNG", bg=BG_CARD, fg=POSITIVE, font=(FONT_MONO, -11, "bold"))
+        self.lbl_dash_mode_badge.pack(side="right", padx=16)
+        tk.Frame(c2, bg=BORDER, height=1).pack(fill="x")
+
+        b2 = tk.Frame(c2, bg=BG_CARD)
+        b2.pack(fill="both", expand=True, padx=16, pady=10)
+
+        mode_row = tk.Frame(b2, bg=BG_CARD)
+        mode_row.pack(fill="x")
+        self.btn_mode_auto = self._make_button(mode_row, "Tự động", lambda: self._set_ctrl_mode("auto"), primary=True, width=159, height=30)
+        self.btn_mode_auto.pack(side="left")
+        self.btn_mode_manual = self._make_button(mode_row, "Thủ công", lambda: self._set_ctrl_mode("manual"), primary=False, width=159, height=30)
+        self.btn_mode_manual.pack(side="right")
+
+        act_row = tk.Frame(b2, bg=BG_CARD)
+        act_row.pack(fill="x", pady=(10, 0))
+        self.btn_dash_pump = self._make_button(act_row, "BƠM: ĐANG TẮT", self._toggle_manual_pump, primary=False, width=184, height=32)
+        self.btn_dash_pump.pack(side="left")
+        self.btn_dash_home = self._make_button(act_row, "Về Home", self._go_home_now, primary=False, width=134, height=32)
+        self.btn_dash_home.pack(side="right")
+
+        self.btn_dash_estop = tk.Frame(
+            b2, bg=BG_SUB, height=32, highlightbackground=NEGATIVE, highlightthickness=1, cursor="hand2"
+        )
+        self.btn_dash_estop.pack(fill="x", side="bottom")
+        self.btn_dash_estop.pack_propagate(False)
+        lbl_es = tk.Label(
+            self.btn_dash_estop, text="DỪNG KHẨN CẤP  (TẮT BƠM & VỀ HOME)",
+            bg=BG_SUB, fg=NEGATIVE, font=(FONT_UI, -11, "bold"), cursor="hand2",
+        )
+        lbl_es.pack(fill="both", expand=True)
+        for w in (self.btn_dash_estop, lbl_es):
+            w.bind("<Button-1>", lambda _e: self._emergency_stop())
+            w.bind("<Enter>", lambda _e: (self.btn_dash_estop.configure(bg="#2a1617"), lbl_es.configure(bg="#2a1617")))
+            w.bind("<Leave>", lambda _e: (self.btn_dash_estop.configure(bg=BG_SUB), lbl_es.configure(bg=BG_SUB)))
+
+        # Thẻ 3: Điều khiển góc Servo thủ công (360 × 208)
+        c3 = tk.Frame(
+            self.side_dash, bg=BG_CARD, width=360, height=208,
+            highlightbackground=BORDER, highlightthickness=1,
+        )
+        c3.pack(fill="x", pady=(16, 0))
+        c3.pack_propagate(False)
+        h3 = tk.Frame(c3, bg=BG_CARD, height=40)
+        h3.pack(fill="x")
+        h3.pack_propagate(False)
+        tk.Label(h3, text="Góc Servo thủ công", bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT_UI, -13, "bold")).pack(side="left", padx=16)
+        self.lbl_dash_servo_badge = tk.Label(h3, text="", bg=BG_CARD, fg=ACCENT_SOFT, font=(FONT_MONO, -11))
+        self.lbl_dash_servo_badge.pack(side="right", padx=16)
+        tk.Frame(c3, bg=BORDER, height=1).pack(fill="x")
+
+        b3 = tk.Frame(c3, bg=BG_CARD)
+        b3.pack(fill="both", expand=True, padx=16, pady=12)
+
+        self._dash_sliders: dict[str, dict] = {}
+        self._dash_slider_lbls: dict[str, tk.Label] = {}
+        for key, label, hi, init_v in (
+            ("pan", "Pan (trái–phải)", 180, self.manual_pan),
+            ("tilt", "Tilt (ngẩng–chúi)", 150, self.manual_tilt),
+        ):
+            top = tk.Frame(b3, bg=BG_CARD, height=18)
+            top.pack(fill="x", pady=(4 if key == "tilt" else 0, 2))
+            top.pack_propagate(False)
+            tk.Label(top, text=label, bg=BG_CARD, fg=TEXT_SECONDARY, font=(FONT_UI, -12)).pack(side="left")
+            vl = tk.Label(top, text=f"{init_v}°", bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT_MONO, -12))
+            vl.pack(side="right")
+            sl = self._make_slider(b3, 0, hi, init_v, lambda v, k=key: self._on_manual_angle(k, v))
+            sl["canvas"].pack(fill="x", pady=(0, 6))
+            self._dash_sliders[key] = sl
+            self._dash_slider_lbls[key] = vl
+
+        tk.Label(
+            b3,
+            text="Kéo thanh trượt để xoay trực tiếp (tự chuyển sang Thủ công). Phím ←/→ chỉnh ±1°, Shift ±5°.",
+            bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_UI, -11),
+            wraplength=324, justify="left", anchor="w",
+        ).pack(fill="x", pady=(6, 0))
+        self._refresh_dashboard_controls()
 
     def _update_bev_span_label(self) -> None:
         wpts = np.array(self.world_pts, dtype=np.float64)
@@ -1083,6 +1647,10 @@ class CalibrationApp:
             box.configure(bg=BG_RAISED, highlightbackground=BORDER, cursor="arrow")
             lbl.configure(bg=BG_RAISED, fg=TEXT_DISABLED, cursor="arrow")
             return
+        if getattr(box, "_active_warn", False):
+            box.configure(bg=BG_RAISED, highlightbackground=WARNING, cursor="hand2")
+            lbl.configure(bg=BG_RAISED, fg=WARNING, cursor="hand2")
+            return
         if box._primary:  # type: ignore[attr-defined]
             box.configure(bg=TEXT_PRIMARY, highlightbackground=TEXT_PRIMARY, cursor="hand2")
             lbl.configure(bg=TEXT_PRIMARY, fg=BG_DEEP, cursor="hand2")
@@ -1098,7 +1666,14 @@ class CalibrationApp:
         for child in self.keycap_bar.winfo_children():
             child.destroy()
 
-        if self.mode == "calibrate":
+        if self._is_verify_view():
+            items = [
+                ("Space", "Tạm dừng"),
+                ("F", "Thu nhỏ" if self.bev_expanded else "Phóng to"),
+                ("C", "Xóa ghim"),
+                ("Q", "Thoát"),
+            ]
+        elif self.mode == "calibrate":
             items = [
                 ("Space", "Tạm dừng"),
                 ("F", "Thu nhỏ" if self.bev_expanded else "Phóng to"),
@@ -1106,18 +1681,26 @@ class CalibrationApp:
                 ("Enter", "Lưu"),
                 ("Q", "Thoát"),
             ]
-        elif self.mode == "verify":
-            items = [
-                ("Space", "Tạm dừng"),
-                ("F", "Thu nhỏ" if self.bev_expanded else "Phóng to"),
-                ("C", "Xóa ghim"),
-                ("Q", "Thoát"),
-            ]
         elif self.mode == "preprocess":
             items = [
                 ("Space", "Tạm dừng"),
                 ("1-3", "Chế độ"),
                 ("Enter", "Lưu"),
+                ("Q", "Thoát"),
+            ]
+        elif self.mode == "fire":
+            items = [
+                ("Space", "Tạm dừng"),
+                ("1-3", "Chế độ"),
+                ("Enter", "Lưu"),
+                ("Q", "Thoát"),
+            ]
+        elif self.mode == "dashboard":
+            items = [
+                ("Space", "Tạm dừng"),
+                ("1-3", "Chế độ"),
+                ("M", "Tự động/Tay"),
+                ("H", "Home"),
                 ("Q", "Thoát"),
             ]
         else:
@@ -1151,16 +1734,20 @@ class CalibrationApp:
             return handler
 
         self.root.bind("<space>", guard(self._toggle_pause))
-        self.root.bind("<f>", guard(lambda: self._toggle_bev_expand() if self.mode in ("calibrate", "verify") else None))
-        self.root.bind("<F>", guard(lambda: self._toggle_bev_expand() if self.mode in ("calibrate", "verify") else None))
-        self.root.bind("<Key-1>", guard(lambda: self._set_prep_view("wipe") if self.mode == "preprocess" else None))
-        self.root.bind("<Key-2>", guard(lambda: self._set_prep_view("blur") if self.mode == "preprocess" else None))
-        self.root.bind("<Key-3>", guard(lambda: self._set_prep_view("raw") if self.mode == "preprocess" else None))
-        self.root.bind("<r>", guard(lambda: self._reset_clicks() if self.mode == "calibrate" else None))
-        self.root.bind("<R>", guard(lambda: self._reset_clicks() if self.mode == "calibrate" else None))
+        self.root.bind("<f>", guard(lambda: self._toggle_bev_expand() if self.mode == "calibrate" else None))
+        self.root.bind("<F>", guard(lambda: self._toggle_bev_expand() if self.mode == "calibrate" else None))
+        self.root.bind("<Key-1>", guard(lambda: self._on_view_key(0)))
+        self.root.bind("<Key-2>", guard(lambda: self._on_view_key(1)))
+        self.root.bind("<Key-3>", guard(lambda: self._on_view_key(2)))
+        self.root.bind("<r>", guard(lambda: self._reset_clicks() if self._is_floor_cal() else None))
+        self.root.bind("<R>", guard(lambda: self._reset_clicks() if self._is_floor_cal() else None))
         self.root.bind("<Return>", guard(self._on_enter_key))
-        self.root.bind("<c>", guard(lambda: self._clear_pins() if self.mode == "verify" else None))
-        self.root.bind("<C>", guard(lambda: self._clear_pins() if self.mode == "verify" else None))
+        self.root.bind("<c>", guard(lambda: self._clear_pins() if self._is_verify_view() else None))
+        self.root.bind("<C>", guard(lambda: self._clear_pins() if self._is_verify_view() else None))
+        self.root.bind("<m>", guard(lambda: self._set_ctrl_mode("manual" if self.ctrl_mode == "auto" else "auto") if self.mode == "dashboard" else None))
+        self.root.bind("<M>", guard(lambda: self._set_ctrl_mode("manual" if self.ctrl_mode == "auto" else "auto") if self.mode == "dashboard" else None))
+        self.root.bind("<h>", guard(lambda: self._go_home_now() if self.mode == "dashboard" else None))
+        self.root.bind("<H>", guard(lambda: self._go_home_now() if self.mode == "dashboard" else None))
         self.root.bind("<q>", guard(self._close))
         self.root.bind("<Q>", guard(self._close))
         self.root.bind("<Escape>", lambda _e: self._close())
@@ -1184,11 +1771,30 @@ class CalibrationApp:
         self.prep_canvas.bind("<Button-1>", self._on_prep_drag)
         self.prep_canvas.bind("<B1-Motion>", self._on_prep_drag)
 
+    def _is_floor_cal(self) -> bool:
+        return self.mode == "calibrate" and self.cal_sub == "floor"
+
+    def _is_verify_view(self) -> bool:
+        return self.mode == "calibrate" and self.cal_sub == "verify"
+
+    def _is_prep_view(self) -> bool:
+        return self.mode == "preprocess"
+
+    def _on_view_key(self, idx: int) -> None:
+        if self._is_prep_view():
+            self._set_prep_view(("wipe", "blur", "raw")[idx])
+        elif self.mode in ("fire", "dashboard"):
+            self._set_fire_view(("overlay", "mask", "hsv")[idx])
+
     def _on_enter_key(self) -> None:
-        if self.mode == "calibrate":
+        if self._is_floor_cal():
             self._save_calibration()
-        elif self.mode == "preprocess":
+        elif self._is_prep_view():
             self._save_preprocess()
+        elif self.mode == "fire":
+            self._save_fire()
+        elif self.mode == "settings":
+            self._apply_settings()
 
     def _on_prep_drag(self, event) -> None:
         if self.prep_view != "wipe":
@@ -1196,7 +1802,7 @@ class CalibrationApp:
         self.wipe_ratio = min(0.95, max(0.05, float(event.x) / CAM_DISP_W))
 
     def _active_H(self) -> np.ndarray | None:
-        if self.mode == "calibrate":
+        if self._is_floor_cal():
             if self.preview_H is not None:
                 return self.preview_H
             if len(self.clicks) == 0:
@@ -1211,7 +1817,7 @@ class CalibrationApp:
         return fx * (disp_w / self.frame_w), fy * (disp_h / self.frame_h)
 
     def _on_cam_motion(self, event, disp_w: int = CAM_DISP_W, disp_h: int = CAM_DISP_H) -> None:
-        if self.mode == "preprocess":
+        if self._is_prep_view():
             return
         fx, fy = self._disp_to_frame(event.x, event.y, disp_w, disp_h)
         self.hover_cam_px = (fx, fy)
@@ -1244,10 +1850,10 @@ class CalibrationApp:
 
     def _on_cam_click(self, event, disp_w: int = CAM_DISP_W, disp_h: int = CAM_DISP_H) -> None:
         self.root.focus_set()
-        if self.mode in ("settings", "preprocess"):
+        if self.mode in ("settings", "fire", "dashboard") or self._is_prep_view():
             return
         fx, fy = self._disp_to_frame(event.x, event.y, disp_w, disp_h)
-        if self.mode == "calibrate":
+        if self._is_floor_cal():
             if len(self.clicks) < self.n_pts:
                 self.clicks.append([round(fx, 1), round(fy, 1)])
                 if len(self.clicks) == self.n_pts:
@@ -1277,7 +1883,7 @@ class CalibrationApp:
         pad_px: int | tuple[int, int, int, int] = BEV_PAD,
     ) -> None:
         self.root.focus_set()
-        if self.mode != "verify":
+        if not self._is_verify_view():
             return
         H = self._active_H()
         if H is None:
@@ -1291,10 +1897,31 @@ class CalibrationApp:
     # ------------------------------------------------------------------
     # Hành động điều khiển
     # ------------------------------------------------------------------
-    def _switch_mode(self, mode: str) -> None:
-        if mode == "verify" and self.saved_H is None:
+    def _set_cal_sub(self, sub: str) -> None:
+        if sub == "verify" and self.saved_H is None:
             self._set_status("Chưa có ma trận Homography — hãy chọn đủ 4 điểm mốc và lưu trước", color=WARNING)
             return
+        self.cal_sub = sub
+        self._switch_mode("calibrate")
+
+    def _refresh_cal_seg(self) -> None:
+        for key, btn in self.cal_seg_btns:
+            active = key == self.cal_sub
+            btn.configure(
+                bg=BG_RAISED if active else BG_CARD,
+                fg=TEXT_PRIMARY if active else TEXT_MUTED,
+                font=(FONT_UI, -12, "bold" if active else "normal"),
+                highlightbackground=BORDER_STRONG if active else BG_CARD,
+                highlightthickness=1,
+            )
+
+    def _switch_mode(self, mode: str) -> None:
+        if mode == "verify":
+            if self.saved_H is None:
+                self._set_status("Chưa có ma trận Homography — hãy chọn đủ 4 điểm mốc và lưu trước", color=WARNING)
+                return
+            self.cal_sub = "verify"
+            mode = "calibrate"
         self.mode = mode
 
         # Cập nhật thanh điều hướng bên trái
@@ -1310,24 +1937,39 @@ class CalibrationApp:
             self._draw_rail_icon(info["icon"], key, fg)
 
         section_titles = {
-            "calibrate": "Hiệu chuẩn mặt phẳng sàn",
-            "verify": "Kiểm tra tọa độ sàn",
+            "dashboard": "Tổng quan vận hành",
+            "calibrate": "Hiệu chuẩn & Kiểm tra sàn",
             "preprocess": "Kiểm tra tiền xử lý ảnh",
+            "fire": "Phân vùng lửa (HSV & Hình thái học)",
             "settings": "Thông số thiết bị & mặt sàn",
         }
         self.lbl_header_section.configure(text=section_titles[mode])
 
-        if mode == "preprocess":
+        self.cal_seg_outer.place_forget()
+        self.prep_seg_outer.place_forget()
+        self.fire_seg_outer.place_forget()
+        if mode == "calibrate":
+            self.cal_seg_outer.place(relx=0.5, rely=0.5, anchor="center")
+            self._refresh_cal_seg()
+        elif mode == "preprocess":
             self.prep_seg_outer.place(relx=0.5, rely=0.5, anchor="center")
             self._refresh_prep_seg()
-        else:
-            self.prep_seg_outer.place_forget()
+        elif mode in ("fire", "dashboard"):
+            self.fire_seg_outer.place(relx=0.5, rely=0.5, anchor="center")
+            self._refresh_fire_seg()
 
         self.side_main.pack_forget()
+        self.side_dash.pack_forget()
         self.side_prep.pack_forget()
+        self.side_fire.pack_forget()
         self.side_settings.pack_forget()
 
-        if mode == "settings":
+        if mode == "dashboard":
+            self.bev_expanded = False
+            self._sync_stage_views()
+            self._refresh_dashboard_controls()
+            self.side_dash.pack(fill="both", expand=True)
+        elif mode == "settings":
             self.bev_expanded = False
             self._sync_stage_views()
             self._load_settings_inputs()
@@ -1337,11 +1979,16 @@ class CalibrationApp:
             self._sync_stage_views()
             self._refresh_preprocess_panel()
             self.side_prep.pack(fill="both", expand=True)
+        elif mode == "fire":
+            self.bev_expanded = False
+            self._sync_stage_views()
+            self._refresh_fire_panel()
+            self.side_fire.pack(fill="both", expand=True)
         else:
             self.side_main.pack(fill="both", expand=True)
             self.panel_cal.pack_forget()
             self.panel_ver.pack_forget()
-            if mode == "calibrate":
+            if self._is_floor_cal():
                 self.panel_cal.pack(fill="both", expand=True)
                 self._refresh_calibrate_panel()
             else:
@@ -1425,8 +2072,115 @@ class CalibrationApp:
         if self.lbl_prep_status_val is not None:
             self.lbl_prep_status_val.configure(text=summary)
 
+    def _set_fire_view(self, view: str) -> None:
+        self.fire_view = view
+        self._refresh_fire_seg()
+
+    def _refresh_fire_seg(self) -> None:
+        for key, btn in self.fire_seg_btns:
+            active = key == self.fire_view
+            btn.configure(
+                bg=BG_RAISED if active else BG_CARD,
+                fg=TEXT_PRIMARY if active else TEXT_MUTED,
+                font=(FONT_UI, -12, "bold" if active else "normal"),
+                highlightbackground=BORDER_STRONG if active else BG_CARD,
+                highlightthickness=1,
+            )
+
+    def _set_hsv_param(self, key: str, value: int) -> None:
+        self.hsv[key] = int(value)
+        self._refresh_fire_panel()
+
+    def _set_morph_ksize(self, ksize: int) -> None:
+        self.morph_ksize = int(ksize)
+        self._refresh_fire_panel()
+
+    def _load_fire_inputs(self) -> None:
+        for ent, val in (
+            (self.ent_min_area, self.min_area),
+            (self.ent_med_win, self.median_window),
+            (self.ent_confirm, self.confirm_frames),
+        ):
+            ent.delete(0, "end")
+            ent.insert(0, str(val))
+
+    def _parse_int(self, ent: tk.Entry, name: str, minimum: int) -> int:
+        try:
+            val = int(ent.get().strip())
+        except ValueError as exc:
+            raise ValueError(f"Giá trị '{name}' phải là số nguyên.") from exc
+        if val < minimum:
+            raise ValueError(f"Giá trị '{name}' phải >= {minimum}.")
+        return val
+
+    def _on_track_param_change(self) -> None:
+        try:
+            area = self._parse_int(self.ent_min_area, "Diện tích tối thiểu", 0)
+            win = self._parse_int(self.ent_med_win, "Median N", 1)
+            cnf = self._parse_int(self.ent_confirm, "Xác nhận K", 1)
+        except ValueError:
+            return
+        self.min_area = area
+        self.median_window = win
+        self.confirm_frames = cnf
+        self.fire_tracker.configure(win, cnf)
+        self._refresh_fire_panel()
+
+    def _save_fire(self) -> None:
+        try:
+            self.min_area = self._parse_int(self.ent_min_area, "Diện tích tối thiểu", 0)
+            self.median_window = self._parse_int(self.ent_med_win, "Median N", 1)
+            self.confirm_frames = self._parse_int(self.ent_confirm, "Xác nhận K", 1)
+        except ValueError as exc:
+            self._set_status(str(exc), color=NEGATIVE)
+            return
+        self.fire_tracker.configure(self.median_window, self.confirm_frames)
+        self.cfg["hsv"] = dict(self.hsv)
+        self.cfg["morph_ksize"] = int(self.morph_ksize)
+        self.cfg["min_area"] = int(self.min_area)
+        self.cfg["median_window"] = int(self.median_window)
+        self.cfg["confirm_frames"] = int(self.confirm_frames)
+        save_config(self.cfg, self.cfg_path)
+        self._load_fire_inputs()
+        self._refresh_fire_panel()
+        self._set_status(
+            f"Đã lưu tách lửa & lọc ({self._hsv_range_text()}, Morph {self._morph_summary_text()}, ≥{self.min_area}px², N={self.median_window}, K={self.confirm_frames})",
+            color=POSITIVE,
+        )
+
+    def _revert_fire(self) -> None:
+        self.hsv = {k: int(v) for k, v in {**DEFAULT_HSV, **(self.cfg.get("hsv") or {})}.items()}
+        self.morph_ksize = int(self.cfg.get("morph_ksize", DEFAULT_MORPH_KSIZE))
+        self.min_area = int(self.cfg.get("min_area", DEFAULT_MIN_AREA))
+        self.median_window = int(self.cfg.get("median_window", DEFAULT_MEDIAN_WINDOW))
+        self.confirm_frames = int(self.cfg.get("confirm_frames", DEFAULT_CONFIRM_FRAMES))
+        self.fire_tracker.configure(self.median_window, self.confirm_frames)
+        self.fire_tracker.reset()
+        self._load_fire_inputs()
+        self._refresh_fire_panel()
+        self._set_status("Đã khôi phục tham số tách lửa & điểm đáy từ config.json")
+
+    def _refresh_fire_panel(self) -> None:
+        for key, val in self.hsv.items():
+            self._hsv_val_lbls[key].configure(text=str(val))
+            self._hsv_sliders[key]["set"](val)
+        for val, btn in self._morph_btns.items():
+            act = val == self.morph_ksize
+            btn.configure(
+                bg=BG_RAISED if act else BG_CARD,
+                fg=ACCENT_SOFT if act else TEXT_SECONDARY,
+                font=(FONT_MONO, -12, "bold" if act else "normal"),
+                highlightbackground=ACCENT if act else BORDER_STRONG,
+            )
+        self.lbl_hsv_badge.configure(text=self._hsv_range_text())
+        self.lbl_morph_badge.configure(text=f"Morph {self._morph_summary_text()}")
+        self.lbl_fire_blur_note.configure(text=f"Đầu vào tiền xử lý: {self._blur_summary_text()}")
+        self.lbl_fire_meta_val.configure(
+            text=f"{self._hsv_range_text()} · ≥{self.min_area}px² · N={self.median_window} K={self.confirm_frames}"
+        )
+
     def _toggle_bev_expand(self) -> None:
-        if self.mode not in ("calibrate", "verify"):
+        if self.mode != "calibrate":
             return
         self.bev_expanded = not self.bev_expanded
         self._sync_stage_views()
@@ -1441,6 +2195,7 @@ class CalibrationApp:
         self.cam_canvas.pack_forget()
         self.bev_large_canvas.pack_forget()
         self.prep_canvas.pack_forget()
+        self.fire_canvas.pack_forget()
         self.bev_canvas.pack_forget()
         self.bev_hud_sep.pack_forget()
         self.bev_hud.pack_forget()
@@ -1448,11 +2203,13 @@ class CalibrationApp:
         self.btn_collapse_bev.pack_forget()
         self.btn_expand_bev.pack_forget()
         self.lbl_main_meta.pack_forget()
+        self.uart_bar.pack_forget()
         self.lbl_bev_span.pack_forget()
         self.cam_meta_norm.pack_forget()
         self.cam_meta_prep.pack_forget()
+        self.cam_meta_fire.pack_forget()
 
-        if self.mode == "preprocess":
+        if self._is_prep_view():
             self.lbl_main_title.configure(text=f"{self._source_label()} — Tiền xử lý")
             self.lbl_main_meta.configure(text=f"{self.frame_w} × {self.frame_h} px")
             self.lbl_main_meta.pack(side="right", padx=16)
@@ -1460,8 +2217,17 @@ class CalibrationApp:
             self.cam_meta_prep.pack(fill="both", expand=True)
             return
 
+        if self.mode in ("fire", "dashboard"):
+            suffix = "Tổng quan" if self.mode == "dashboard" else "Tách lửa"
+            self.lbl_main_title.configure(text=f"{self._source_label()} — {suffix}")
+            self.uart_bar.pack(side="right", padx=16, pady=8)
+            self._refresh_uart_ui()
+            self.fire_canvas.pack(pady=9)
+            self.cam_meta_fire.pack(fill="both", expand=True)
+            return
+
         self.cam_meta_norm.pack(fill="both", expand=True)
-        if self.bev_expanded and self.mode in ("calibrate", "verify"):
+        if self.bev_expanded and self.mode == "calibrate":
             self.lbl_main_title.configure(text="Bản đồ tọa độ sàn")
             self.lbl_main_meta.configure(text=span_txt)
             self.btn_collapse_bev.pack(side="right", padx=(0, 12), pady=8)
@@ -1525,7 +2291,7 @@ class CalibrationApp:
     def _active_metric_pt(self) -> tuple[float, float] | None:
         if self.hover_cm is not None:
             return self.hover_cm
-        if self.mode == "verify" and self.pins_cm:
+        if self._is_verify_view() and self.pins_cm:
             return self.pins_cm[-1]
         return None
 
@@ -1755,14 +2521,14 @@ class CalibrationApp:
 
         disp_bgr = cv2.resize(self.frame_base, (disp_w, disp_h), interpolation=cv2.INTER_AREA)
         H = self._active_H()
-        if H is not None and (self.mode in ("verify", "settings") or self.preview_H is not None):
+        if H is not None and (self._is_verify_view() or self.mode == "settings" or self.preview_H is not None):
             disp_bgr = self._draw_blended_grid_cam(disp_bgr, H, disp_w, disp_h)
 
         rgb = cv2.cvtColor(disp_bgr, cv2.COLOR_BGR2RGB)
         self._cam_photo = ImageTk.PhotoImage(Image.fromarray(rgb))
         canvas.create_image(0, 0, image=self._cam_photo, anchor="nw")
 
-        if self.mode == "calibrate":
+        if self._is_floor_cal():
             pts_disp = [self._frame_to_disp(u, v, disp_w, disp_h) for u, v in self.clicks]
             if len(pts_disp) >= 2:
                 flat = [c for p in pts_disp for c in p]
@@ -1918,7 +2684,7 @@ class CalibrationApp:
             self._draw_ruler_pill(canvas, min(max(tx, bx0), bx1), x_lbl_y, f"{target_cm[0]:.1f}", "center", -10)
             self._draw_ruler_pill(canvas, y_lbl_x, min(max(ty, by_top), by_bottom), f"{target_cm[1]:.1f}", "e", -10)
 
-        if self.mode == "verify":
+        if self._is_verify_view():
             for i, (wx, wy) in enumerate(self.pins_cm):
                 bx, by = w2b(wx, wy)
                 self._draw_reticle(canvas, bx, by, PROBE, radius=6 if detailed else 5)
@@ -1977,24 +2743,422 @@ class CalibrationApp:
                 border_color=PROBE, fg=PROBE, dx=0, dy=0, anchor="ne",
             )
 
+    def _pick_uart_port(self) -> None:
+        ports = list_serial_ports()
+        menu = tk.Menu(
+            self.root, tearoff=0, bg=BG_CARD, fg=TEXT_PRIMARY,
+            activebackground=BG_HOVER, activeforeground=ACCENT_SOFT, font=(FONT_MONO, -11),
+        )
+        if not ports:
+            menu.add_command(label="(Không tìm thấy cổng COM)", state="disabled")
+        else:
+            for p in ports:
+                menu.add_command(label=p, command=lambda port=p: self._set_uart_port(port))
+        x = self.btn_uart_port.winfo_rootx()
+        y = self.btn_uart_port.winfo_rooty() + self.btn_uart_port.winfo_height()
+        menu.tk_popup(x, y)
+
+    def _set_uart_port(self, port: str) -> None:
+        self.uart_port = port
+        self._refresh_uart_ui()
+
+    def _refresh_uart_ui(self) -> None:
+        port_txt = f"{self.uart_port} ▾" if self.uart_port else "Chọn COM ▾"
+        self.btn_uart_port._lbl.configure(text=port_txt)  # type: ignore[attr-defined]
+        if self.uart.connected:
+            self.uart_dot.itemconfig(self._uart_oval, fill=POSITIVE)
+            self.btn_uart_toggle._lbl.configure(text="Ngắt")  # type: ignore[attr-defined]
+        else:
+            self.uart_dot.itemconfig(self._uart_oval, fill=TEXT_MUTED)
+            self.btn_uart_toggle._lbl.configure(text="Kết nối")  # type: ignore[attr-defined]
+
+    def _uart_home_angles(self) -> tuple[float, float]:
+        lim = self.cfg.get("pantilt_limits_deg") or {}
+        return float(lim.get("pan_offset", 90.0)), float(lim.get("tilt_offset", 90.0))
+
+    def _toggle_uart(self) -> None:
+        if self.uart.connected:
+            pan_h, tilt_h = self._uart_home_angles()
+            self.uart.close(pan_home=pan_h, tilt_home=tilt_h)
+            self._refresh_uart_ui()
+            self._set_status("Đã ngắt kết nối ESP32 (đã gửi lệnh tắt bơm F0)")
+            return
+        if not self.uart_port:
+            ports = list_serial_ports()
+            if ports:
+                self.uart_port = ports[0]
+            else:
+                self._set_status("Chưa có cổng COM (kiểm tra cáp USB-C hoặc cài pyserial)", color=WARNING)
+                return
+        try:
+            self.uart.connect(self.uart_port)
+        except Exception as exc:
+            self._refresh_uart_ui()
+            self._set_status(str(exc), color=NEGATIVE)
+            return
+        self._refresh_uart_ui()
+        if self._mock_uart:
+            self._set_status(f"Đã kết nối ESP32 mô phỏng ({self.uart_port})", color=WARNING)
+        else:
+            self._set_status(f"Đã kết nối ESP32 qua {self.uart_port} (115200 baud)", color=POSITIVE)
+
+    def _set_ctrl_mode(self, mode: str) -> None:
+        if mode == self.ctrl_mode:
+            return
+        self.ctrl_mode = mode
+        if mode == "auto":
+            self.manual_pump = False  # Tránh bơm kẹt trạng thái bật khi trả về Tự động
+            self._set_status("Đã chuyển sang chế độ TỰ ĐỘNG (AI bám lửa)")
+        else:
+            self.manual_pan = int(round(self._last_cmd_angles[0]))
+            self.manual_tilt = int(round(min(150.0, self._last_cmd_angles[1])))
+            self._set_status("Đã chuyển sang chế độ THỦ CÔNG (điều khiển tay Pan–Tilt & bơm)")
+        self._refresh_dashboard_controls()
+
+    def _on_manual_angle(self, key: str, value: int) -> None:
+        if self.ctrl_mode != "manual":
+            self.ctrl_mode = "manual"
+        if key == "pan":
+            self.manual_pan = int(value)
+        else:
+            self.manual_tilt = int(value)
+        self._last_cmd_angles = (float(self.manual_pan), float(self.manual_tilt))
+        self._refresh_dashboard_controls()
+
+    def _toggle_manual_pump(self) -> None:
+        if self.ctrl_mode != "manual":
+            return
+        if not self.manual_pump and not self.uart.connected:
+            self._set_status("Chưa kết nối ESP32 — hãy chọn COM và bấm Kết nối trước khi bật bơm", color=WARNING)
+            return
+        self.manual_pump = not self.manual_pump
+        self._refresh_dashboard_controls()
+        if self.uart.connected:
+            try:
+                self.uart.send(float(self.manual_pan), float(self.manual_tilt), self.manual_pump)
+            except RuntimeError as exc:
+                self.manual_pump = False
+                self._refresh_dashboard_controls()
+                self._refresh_uart_ui()
+                self._set_status(str(exc), color=NEGATIVE)
+                return
+        state_txt = "BẬT" if self.manual_pump else "TẮT"
+        self._set_status(f"Bơm thủ công: {state_txt}", color=WARNING if self.manual_pump else TEXT_SECONDARY)
+
+    def _go_home_now(self) -> None:
+        pan_h, tilt_h = self._uart_home_angles()
+        tilt_h = min(150.0, max(0.0, tilt_h))
+        self.ctrl_mode = "manual"
+        self.manual_pump = False
+        self.manual_pan = int(round(pan_h))
+        self.manual_tilt = int(round(tilt_h))
+        self._last_cmd_angles = (float(self.manual_pan), float(self.manual_tilt))
+        self._refresh_dashboard_controls()
+        if self.uart.connected:
+            try:
+                self.uart.send(float(self.manual_pan), float(self.manual_tilt), False)
+            except RuntimeError as exc:
+                self._set_status(str(exc), color=NEGATIVE)
+                return
+        self._set_status(f"Đã đưa cụm về Home ({self.manual_pan}°, {self.manual_tilt}°) và tắt bơm")
+
+    def _emergency_stop(self) -> None:
+        pan_h, tilt_h = self._uart_home_angles()
+        tilt_h = min(150.0, max(0.0, tilt_h))
+        self.ctrl_mode = "manual"
+        self.manual_pump = False
+        self.manual_pan = int(round(pan_h))
+        self.manual_tilt = int(round(tilt_h))
+        self._last_cmd_angles = (float(self.manual_pan), float(self.manual_tilt))
+        self._refresh_dashboard_controls()
+        if self.uart.connected:
+            try:
+                self.uart.send(float(self.manual_pan), float(self.manual_tilt), False)
+            except RuntimeError:
+                pass
+        self._set_status("DỪNG KHẨN CẤP: Đã tắt bơm & chuyển về Thủ công / Home", color=NEGATIVE)
+
+    def _refresh_dashboard_controls(self) -> None:
+        is_manual = self.ctrl_mode == "manual"
+        self.lbl_dash_mode_badge.configure(
+            text="THỦ CÔNG" if is_manual else "TỰ ĐỘNG",
+            fg=WARNING if is_manual else POSITIVE,
+        )
+        self.btn_mode_auto._primary = not is_manual  # type: ignore[attr-defined]
+        self.btn_mode_manual._primary = is_manual  # type: ignore[attr-defined]
+        self._refresh_button_style(self.btn_mode_auto)
+        self._refresh_button_style(self.btn_mode_manual)
+
+        pump_on_ui = is_manual and self.manual_pump
+        self.btn_dash_pump._active_warn = pump_on_ui  # type: ignore[attr-defined]
+        self.btn_dash_pump._lbl.configure(text="BƠM: ĐANG BẬT" if pump_on_ui else "BƠM: ĐANG TẮT")  # type: ignore[attr-defined]
+        self._set_button_enabled(self.btn_dash_pump, is_manual)
+
+        self._dash_sliders["pan"]["set"](self.manual_pan)
+        self._dash_sliders["tilt"]["set"](self.manual_tilt)
+        self._dash_slider_lbls["pan"].configure(text=f"{self.manual_pan}°")
+        self._dash_slider_lbls["tilt"].configure(text=f"{self.manual_tilt}°")
+        self.lbl_dash_servo_badge.configure(text=f"Pan {self.manual_pan}° · Tilt {self.manual_tilt}°")
+
+    def _step_pipeline(self) -> dict | None:
+        """Chạy trọn dây chuyền Feat 2 -> 3 -> 4 -> 5 -> 6 -> 7 trên mọi tab (không ngắt heartbeat ESP32)."""
+        if self.frame_base is None:
+            return None
+
+        prep_cfg = {**self.cfg, "blur_ksize": self.blur_ksize, "blur_sigma": self.blur_sigma}
+        blurred = preprocess_frame(self.frame_base, prep_cfg)
+        fire_mask, hsv_mask = segment_fire(blurred, {"hsv": self.hsv, "morph_ksize": self.morph_ksize})
+        target = find_fire_target(fire_mask, self.min_area)
+        raw_pt = None if target is None else target["bottom_pt"]
+
+        if self.paused and self.reader.is_live:
+            confirmed = self.fire_tracker.streak >= self.confirm_frames
+            stable_pt = (
+                (float(np.median([p[0] for p in self.fire_tracker.history])),
+                 float(np.median([p[1] for p in self.fire_tracker.history])))
+                if self.fire_tracker.history else raw_pt
+            )
+        else:
+            confirmed, stable_pt = self.fire_tracker.update(raw_pt)
+
+        loc = None
+        if stable_pt is not None and self.saved_H is not None:
+            try:
+                loc = localize_fire(
+                    stable_pt, self.saved_H, self.cfg.get("camera_xyz_cm", [0.0, 0.0, 0.0])
+                )
+            except ValueError:
+                loc = None
+
+        ang = None
+        if loc is not None:
+            ang = compute_pantilt_angles(
+                (loc["x_cm"], loc["y_cm"]),
+                self.cfg.get("pantilt_xyz_cm", [0.0, 0.0, 0.0]),
+                self.cfg.get("pantilt_limits_deg"),
+            )
+
+        if self.ctrl_mode == "manual":
+            cmd_pan, cmd_tilt, cmd_fire = float(self.manual_pan), float(self.manual_tilt), self.manual_pump
+        elif confirmed and ang is not None:
+            self._last_cmd_angles = (ang["pan_deg"], ang["tilt_deg"])
+            cmd_pan, cmd_tilt, cmd_fire = ang["pan_deg"], ang["tilt_deg"], True
+        else:
+            cmd_pan, cmd_tilt = self._last_cmd_angles
+            cmd_fire = False
+
+        if self.uart.connected:
+            try:
+                self.uart.send(cmd_pan, cmd_tilt, cmd_fire)
+            except RuntimeError as exc:
+                self._refresh_uart_ui()
+                self.uart_dot.itemconfig(self._uart_oval, fill=NEGATIVE)
+                self._set_status(str(exc), color=NEGATIVE)
+
+        return {
+            "blurred": blurred,
+            "fire_mask": fire_mask,
+            "hsv_mask": hsv_mask,
+            "target": target,
+            "raw_pt": raw_pt,
+            "confirmed": confirmed,
+            "stable_pt": stable_pt,
+            "loc": loc,
+            "ang": ang,
+            "cmd_pan": cmd_pan,
+            "cmd_tilt": cmd_tilt,
+            "cmd_fire": cmd_fire,
+        }
+
+    def _render_fire_canvas(self, st: dict | None) -> None:
+        canvas = self.fire_canvas
+        canvas.delete("all")
+        if st is None:
+            canvas.create_text(
+                CAM_DISP_W // 2, CAM_DISP_H // 2,
+                text="Đang kết nối camera...", fill=TEXT_SECONDARY, font=(FONT_UI, -13),
+            )
+            return
+
+        blurred = st["blurred"]
+        fire_mask = st["fire_mask"]
+        hsv_mask = st["hsv_mask"]
+        target = st["target"]
+        raw_pt = st["raw_pt"]
+        confirmed = st["confirmed"]
+        stable_pt = st["stable_pt"]
+        loc = st["loc"]
+        ang = st["ang"]
+        cmd_pan = st["cmd_pan"]
+        cmd_tilt = st["cmd_tilt"]
+        active_mask = hsv_mask if self.fire_view == "hsv" else fire_mask
+
+        count = int(cv2.countNonZero(active_mask))
+        pct = 100.0 * count / max(active_mask.size, 1)
+        self.lbl_fire_pixels.configure(
+            text=f"{count:,} px ({pct:.2f}%)",
+            fg=POSITIVE if confirmed else (WARNING if stable_pt is not None else TEXT_MUTED),
+        )
+
+        if loc is not None and ang is not None:
+            clamp_note = " (kẹp)" if ang["clamped"] else ""
+            meta_color = WARNING if (not confirmed or ang["clamped"]) else POSITIVE
+            self.lbl_fire_meta_val.configure(
+                text=(
+                    f"X {loc['x_cm']:.1f} Y {loc['y_cm']:.1f} cm · "
+                    f"Ds {loc['d_floor_cm']:.1f} D3D {loc['d_3d_cm']:.1f} · "
+                    f"Pan {ang['pan_deg']:.1f}° Tilt {ang['tilt_deg']:.1f}°{clamp_note}"
+                ),
+                fg=meta_color,
+            )
+        elif stable_pt is not None and self.saved_H is None:
+            self.lbl_fire_meta_val.configure(
+                text="Chưa hiệu chuẩn Homography (H) — vào mục Hiệu chuẩn để định vị cm",
+                fg=WARNING,
+            )
+        else:
+            self.lbl_fire_meta_val.configure(
+                text=f"{self._hsv_range_text()} · ≥{self.min_area}px² · N={self.median_window} K={self.confirm_frames}",
+                fg=PROBE,
+            )
+
+        if self.mode == "dashboard":
+            if confirmed and stable_pt is not None:
+                self.lbl_dash_state.configure(text="BÁO CHÁY", fg=NEGATIVE)
+            elif stable_pt is not None:
+                streak = min(self.fire_tracker.streak, self.confirm_frames)
+                self.lbl_dash_state.configure(text=f"CHỜ {streak}/{self.confirm_frames}", fg=WARNING)
+            else:
+                self.lbl_dash_state.configure(text="AN TOÀN", fg=POSITIVE)
+
+            if loc is not None and ang is not None:
+                self._dash_kpis["xy"].configure(text=f"{loc['x_cm']:.1f}, {loc['y_cm']:.1f}", fg=PROBE)
+                self._dash_kpis["dist"].configure(text=f"{loc['d_floor_cm']:.0f} / {loc['d_3d_cm']:.0f} cm", fg=TEXT_PRIMARY)
+                cl = "*" if ang["clamped"] else ""
+                p_col = WARNING if ang["clamped"] else ACCENT_SOFT
+                self._dash_kpis["pan"].configure(text=f"{ang['pan_deg']:.1f}°{cl}", fg=p_col)
+                self._dash_kpis["tilt"].configure(text=f"{ang['tilt_deg']:.1f}°{cl}", fg=p_col)
+            else:
+                for k in ("xy", "dist", "pan", "tilt"):
+                    self._dash_kpis[k].configure(text="—", fg=TEXT_MUTED)
+            if self.ctrl_mode == "auto":
+                ap, at = int(round(cmd_pan)), int(round(min(150.0, cmd_tilt)))
+                self._dash_sliders["pan"]["set"](ap)
+                self._dash_sliders["tilt"]["set"](at)
+                self._dash_slider_lbls["pan"].configure(text=f"{ap}°")
+                self._dash_slider_lbls["tilt"].configure(text=f"{at}°")
+                self.lbl_dash_servo_badge.configure(text=f"Pan {ap}° · Tilt {at}°")
+
+        if confirmed and stable_pt is not None:
+            self.lbl_fire_track_val.configure(
+                text=f"CHÁY · (û, v̂) = ({stable_pt[0]:.0f}, {stable_pt[1]:.0f}) px",
+                fg=POSITIVE,
+            )
+            status_tag, status_color = "XÁC NHẬN CHÁY", POSITIVE
+        elif stable_pt is not None:
+            streak = min(self.fire_tracker.streak, self.confirm_frames)
+            self.lbl_fire_track_val.configure(
+                text=f"Xác nhận {streak}/{self.confirm_frames} · ({stable_pt[0]:.0f}, {stable_pt[1]:.0f}) px",
+                fg=WARNING,
+            )
+            status_tag, status_color = f"CHỜ XÁC NHẬN {streak}/{self.confirm_frames}", WARNING
+        else:
+            self.lbl_fire_track_val.configure(text="Trạng thái: Chưa phát hiện", fg=TEXT_MUTED)
+            status_tag, status_color = "KHÔNG CÓ LỬA", BORDER_STRONG
+
+        if self.fire_view == "overlay":
+            disp = cv2.resize(blurred, (CAM_DISP_W, CAM_DISP_H), interpolation=cv2.INTER_AREA)
+            if self.mode == "dashboard" and self.saved_H is not None:
+                disp = self._draw_blended_grid_cam(disp, self.saved_H, CAM_DISP_W, CAM_DISP_H)
+            mask_d = cv2.resize(fire_mask, (CAM_DISP_W, CAM_DISP_H), interpolation=cv2.INTER_NEAREST)
+            tint = disp.copy()
+            tint[mask_d > 0] = BGR_ACCENT
+            comp = cv2.addWeighted(tint, 0.44, disp, 0.56, 0)
+            tag_text, tag_color = "LỚP PHỦ FIRE MASK", ACCENT
+        else:
+            mask_d = cv2.resize(active_mask, (CAM_DISP_W, CAM_DISP_H), interpolation=cv2.INTER_NEAREST)
+            comp = np.full((CAM_DISP_H, CAM_DISP_W, 3), (16, 15, 15), dtype=np.uint8)
+            comp[mask_d > 0] = (237, 237, 237)
+            if self.mode == "dashboard" and self.saved_H is not None:
+                H_inv = np.linalg.inv(self.saved_H)
+                poly = project_world_to_pixel(self.world_pts, H_inv)
+                poly[:, 0] *= CAM_DISP_W / self.frame_w
+                poly[:, 1] *= CAM_DISP_H / self.frame_h
+                cv2.polylines(comp, [np.round(poly).astype(np.int32)], True, BGR_ACCENT, 2, cv2.LINE_AA)
+            tag_text = "FIRE MASK (SAU MORPH)" if self.fire_view == "mask" else "HSV THÔ (TRƯỚC MORPH)"
+            tag_color = PROBE if self.fire_view == "mask" else BORDER_STRONG
+
+        if self.fire_view != "hsv" and target is not None:
+            box_bgr = BGR_POSITIVE if confirmed else BGR_WARNING
+            sx, sy = CAM_DISP_W / self.frame_w, CAM_DISP_H / self.frame_h
+            cnt = np.round(target["contour"].astype(np.float64) * [sx, sy]).astype(np.int32)
+            cv2.drawContours(comp, [cnt], -1, box_bgr, 1, cv2.LINE_AA)
+            x, y, w, h = target["bbox"]
+            p1 = (int(round(x * sx)), int(round(y * sy)))
+            p2 = (int(round((x + w) * sx)), int(round((y + h) * sy)))
+            cv2.rectangle(comp, p1, p2, box_bgr, 2, cv2.LINE_AA)
+
+        rgb = cv2.cvtColor(comp, cv2.COLOR_BGR2RGB)
+        self._fire_photo = ImageTk.PhotoImage(Image.fromarray(rgb))
+        canvas.create_image(0, 0, image=self._fire_photo, anchor="nw")
+        self._draw_tag(canvas, 12, 16, tag_text, border_color=tag_color, fg=TEXT_PRIMARY, dx=0, dy=0, anchor="nw")
+        if self._mock_cv:
+            self._draw_tag(canvas, 12, 42, "MOCK · FEAT 03–04", border_color=WARNING, fg=WARNING, dx=0, dy=0, anchor="nw")
+
+        if self.mode == "dashboard" and self.saved_H is not None:
+            H_inv = np.linalg.inv(self.saved_H)
+            corners_px = project_world_to_pixel(self.world_pts, H_inv)
+            for i, (px, py) in enumerate(corners_px):
+                dx, dy = self._frame_to_disp(float(px), float(py))
+                canvas.create_oval(dx - 3, dy - 3, dx + 3, dy + 3, fill=ACCENT, outline=BG_DEEP, width=1)
+                canvas.create_text(dx + 7, dy - 7, text=f"P{i + 1}", fill=ACCENT_SOFT, font=(FONT_MONO, -9, "bold"), anchor="w")
+
+        if self.fire_view != "hsv":
+            self._draw_tag(
+                canvas, CAM_DISP_W - 12, 16, status_tag,
+                border_color=status_color,
+                fg=status_color if status_color != BORDER_STRONG else TEXT_MUTED,
+                dx=0, dy=0, anchor="ne",
+            )
+            if raw_pt is not None:
+                rx, ry = self._frame_to_disp(*raw_pt)
+                canvas.create_oval(rx - 3, ry - 3, rx + 3, ry + 3, fill=TEXT_PRIMARY, outline=BG_DEEP, width=1)
+            if stable_pt is not None:
+                sx_p, sy_p = self._frame_to_disp(*stable_pt)
+                pt_col = POSITIVE if confirmed else WARNING
+                self._draw_reticle(canvas, sx_p, sy_p, pt_col, radius=6)
+                lbl = (
+                    f"({loc['x_cm']:.1f}, {loc['y_cm']:.1f}) cm"
+                    if loc is not None
+                    else f"({stable_pt[0]:.0f}, {stable_pt[1]:.0f})"
+                )
+                self._draw_tag(canvas, sx_p, sy_p, lbl, border_color=pt_col, fg=pt_col, dx=10, dy=12)
+
     def _render_frame(self) -> None:
         if not self.paused and self.reader.is_live:
             latest = self.reader.get_frame()
             if latest is not None:
                 self.frame_base = latest
 
-        if self.mode == "preprocess":
+        # Luôn chạy pipeline trên mọi tab để không rớt tracking & heartbeat ESP32
+        self._last_pipeline = self._step_pipeline()
+
+        if self._is_prep_view():
             self._render_preprocess_canvas()
             return
 
-        if self.bev_expanded and self.mode in ("calibrate", "verify"):
+        if self.mode in ("fire", "dashboard"):
+            self._render_fire_canvas(self._last_pipeline)
+            return
+
+        if self.bev_expanded and self.mode == "calibrate":
             self._render_bev_canvas(
                 self.bev_large_canvas, BEV_LARGE_W, BEV_LARGE_H, BEV_LARGE_PAD, detailed=True
             )
             self._render_camera_canvas(self.cam_mini_canvas, CAM_MINI_W, CAM_MINI_H, compact=True)
         else:
             self._render_camera_canvas(self.cam_canvas, CAM_DISP_W, CAM_DISP_H, compact=False)
-            if self.mode in ("calibrate", "verify"):
+            if self.mode == "calibrate":
                 self._render_bev_canvas(self.bev_canvas, BEV_W, BEV_H, BEV_PAD, detailed=False)
 
     def _tick(self) -> None:
@@ -2007,6 +3171,8 @@ class CalibrationApp:
         if self._closed:
             return
         self._closed = True
+        pan_h, tilt_h = self._uart_home_angles()
+        self.uart.close(pan_home=pan_h, tilt_home=tilt_h)
         self.reader.close()
         self.root.destroy()
 
@@ -2014,6 +3180,8 @@ class CalibrationApp:
         try:
             self.root.mainloop()
         finally:
+            pan_h, tilt_h = self._uart_home_angles()
+            self.uart.close(pan_home=pan_h, tilt_home=tilt_h)
             self.reader.close()
 
 

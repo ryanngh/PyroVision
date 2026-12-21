@@ -30,3 +30,6 @@ desktop.ini
 *.tmp
 data/captures/
 data/videos/
+
+# Local calibration config
+configs/config.json
