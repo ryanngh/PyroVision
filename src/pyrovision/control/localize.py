@@ -18,6 +18,8 @@ def localize_fire(
     camera_xyz_cm: Sequence[float],
 ) -> dict[str, float]:
     """Đổi điểm đáy (u, v) px sang tọa độ sàn (X, Y) cm và tính khoảng cách Ds, D3D."""
+    if isinstance(bottom_pt, (str, bytes)):
+        raise ValueError("bottom_pt phải gồm đúng 2 tọa độ số thực (u, v).")
     try:
         u, v = (float(val) for val in bottom_pt)
     except (TypeError, ValueError) as exc:
@@ -27,10 +29,15 @@ def localize_fire(
 
     if H is None:
         raise ValueError("Ma trận Homography H không được rỗng.")
-    H_arr = np.asarray(H, dtype=np.float64)
+    try:
+        H_arr = np.asarray(H, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Ma trận Homography H không hợp lệ.") from exc
     if H_arr.shape != (3, 3) or not np.all(np.isfinite(H_arr)):
         raise ValueError("Ma trận Homography H phải có kích thước 3x3 hợp lệ.")
 
+    if isinstance(camera_xyz_cm, (str, bytes)):
+        raise ValueError("camera_xyz_cm phải gồm đúng 3 tọa độ (Xc, Yc, hc).")
     try:
         xc, yc, hc = (float(val) for val in camera_xyz_cm)
     except (TypeError, ValueError) as exc:
@@ -61,7 +68,10 @@ def localize_fire(
 
 def estimate_distance_pinhole(focal_px: float, ref_size_cm: float, ref_size_px: float) -> float:
     """Ước lượng khoảng cách dự phòng theo mô hình camera lỗ kim: D = f * S_ref / s_px."""
-    f, s_real, s_px = float(focal_px), float(ref_size_cm), float(ref_size_px)
+    try:
+        f, s_real, s_px = float(focal_px), float(ref_size_cm), float(ref_size_px)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Các tham số phải là số thực.") from exc
     if not all(math.isfinite(val) for val in (f, s_real, s_px)):
         raise ValueError("Các tham số phải là số hữu hạn.")
     if f <= 0.0 or s_real <= 0.0 or s_px <= 0.0:

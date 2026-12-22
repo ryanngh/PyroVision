@@ -16,7 +16,10 @@ DEFAULT_PANTILT_LIMITS: dict[str, Any] = {
 
 def clamp_angle(angle_deg: float, min_deg: float, max_deg: float) -> tuple[float, bool]:
     """Kẹp góc vào khoảng [min_deg, max_deg] và trả về (góc_sau_kẹp, bị_kẹp)."""
-    ang, lo, hi = float(angle_deg), float(min_deg), float(max_deg)
+    try:
+        ang, lo, hi = float(angle_deg), float(min_deg), float(max_deg)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Góc và giới hạn kẹp phải là số thực.") from exc
     if not all(math.isfinite(val) for val in (ang, lo, hi)):
         raise ValueError("Góc và giới hạn kẹp phải là số hữu hạn.")
     if lo > hi:
@@ -32,6 +35,8 @@ def compute_pantilt_angles(
     z_target_cm: float = 0.0,
 ) -> dict[str, float | bool]:
     """Tính góc Servo Pan–Tilt với trục +Y hướng thẳng vào sàn và kẹp miền an toàn."""
+    if isinstance(target_xy_cm, (str, bytes)):
+        raise ValueError("target_xy_cm phải gồm đúng 2 tọa độ (X, Y).")
     try:
         tx, ty = (float(val) for val in target_xy_cm)
     except (TypeError, ValueError) as exc:
@@ -39,6 +44,8 @@ def compute_pantilt_angles(
     if not (math.isfinite(tx) and math.isfinite(ty)):
         raise ValueError("target_xy_cm phải gồm các số hữu hạn.")
 
+    if isinstance(pantilt_xyz_cm, (str, bytes)):
+        raise ValueError("pantilt_xyz_cm phải gồm đúng 3 tọa độ (Xp, Yp, hp).")
     try:
         px, py, hp = (float(val) for val in pantilt_xyz_cm)
     except (TypeError, ValueError) as exc:
@@ -48,7 +55,10 @@ def compute_pantilt_angles(
     if hp < 0.0:
         raise ValueError("Độ cao cụm Pan–Tilt hp phải không âm.")
 
-    zt = float(z_target_cm)
+    try:
+        zt = float(z_target_cm)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("z_target_cm phải là số thực.") from exc
     if not math.isfinite(zt):
         raise ValueError("z_target_cm phải là số hữu hạn.")
 
@@ -64,8 +74,11 @@ def compute_pantilt_angles(
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("Giới hạn pan/tilt phải là cặp [min, max].") from exc
 
-    pan_offset = float(lim["pan_offset"])
-    tilt_offset = float(lim["tilt_offset"])
+    try:
+        pan_offset = float(lim["pan_offset"])
+        tilt_offset = float(lim["tilt_offset"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("pan_offset và tilt_offset phải là số thực.") from exc
     if not (math.isfinite(pan_offset) and math.isfinite(tilt_offset)):
         raise ValueError("pan_offset và tilt_offset phải là số hữu hạn.")
 
