@@ -161,8 +161,8 @@ def test_config_and_ui_integration() -> None:
     H = np.array(cfg["homography"], dtype=np.float64)
     img_pts = cfg["img_pts_px"]
     loc = localize_fire(img_pts[2], H, cfg["camera_xyz_cm"])
-    assert math.isclose(loc["x_cm"], 50.0, abs_tol=0.5)
-    assert math.isclose(loc["y_cm"], 50.0, abs_tol=0.5)
+    assert math.isclose(loc["x_cm"], float(cfg["world_pts_cm"][2][0]), abs_tol=0.5)
+    assert math.isclose(loc["y_cm"], float(cfg["world_pts_cm"][2][1]), abs_tol=0.5)
     ang = compute_pantilt_angles(
         (loc["x_cm"], loc["y_cm"]),
         cfg["pantilt_xyz_cm"],
@@ -172,8 +172,8 @@ def test_config_and_ui_integration() -> None:
 
     import pyrovision.calibration.ui as ui_mod
 
-    assert ui_mod._MOCK_LOCALIZE is False
-    assert ui_mod._MOCK_PANTILT is False
+    assert ui_mod.localize_fire is localize_fire
+    assert ui_mod.compute_pantilt_angles is compute_pantilt_angles
 
 
 def test_geometry() -> None:

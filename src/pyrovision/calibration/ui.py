@@ -11,10 +11,24 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
-from collections import deque
-
 from pyrovision.camera import preprocess_frame, resize_frame
 from pyrovision.config import DEFAULT_CONFIG, load_config, save_config
+from pyrovision.control import (
+    SerialBridge,
+    compute_pantilt_angles,
+    list_serial_ports,
+    localize_fire,
+)
+from pyrovision.detection import (
+    DEFAULT_CONFIRM_FRAMES,
+    DEFAULT_HSV,
+    DEFAULT_MEDIAN_WINDOW,
+    DEFAULT_MIN_AREA,
+    DEFAULT_MORPH_KSIZE,
+    FireTracker,
+    find_fire_target,
+    segment_fire,
+)
 
 from .homography import (
     build_bev_transform,
@@ -24,124 +38,6 @@ from .homography import (
     pixel_to_world,
     project_world_to_pixel,
 )
-
-# Tự động nạp module thật khi có; chưa có thì dùng mock tạm ngay trong UI
-try:
-    from pyrovision.detection.fire_mask import DEFAULT_HSV, DEFAULT_MORPH_KSIZE, segment_fire
-    _MOCK_FIRE_MASK = False
-except ImportError:
-    _MOCK_FIRE_MASK = True
-    DEFAULT_HSV = {"h_min": 0, "h_max": 35, "s_min": 120, "v_min": 200}
-    DEFAULT_MORPH_KSIZE = 5
-
-    def segment_fire(frame_bgr: np.ndarray, cfg: dict) -> tuple[np.ndarray, np.ndarray]:
-        h, w = frame_bgr.shape[:2]
-        mask = np.zeros((h, w), dtype=np.uint8)
-        cx, cy = int(0.52 * w), int(0.58 * h)
-        cv2.ellipse(mask, (cx, cy), (22, 32), 0, 0, 360, 255, -1)
-        hsv = mask.copy()
-        for dx, dy in ((-70, -45), (55, -60), (80, 40)):
-            cv2.circle(hsv, (cx + dx, cy + dy), 2, 255, -1)
-        return mask, hsv
-
-try:
-    from pyrovision.detection.tracker import (
-        DEFAULT_CONFIRM_FRAMES,
-        DEFAULT_MEDIAN_WINDOW,
-        DEFAULT_MIN_AREA,
-        FireTracker,
-        find_fire_target,
-    )
-    _MOCK_TRACKER = False
-except ImportError:
-    _MOCK_TRACKER = True
-    DEFAULT_MIN_AREA = 300
-    DEFAULT_MEDIAN_WINDOW = 7
-    DEFAULT_CONFIRM_FRAMES = 3
-
-    def find_fire_target(fire_mask: np.ndarray, min_area: int = DEFAULT_MIN_AREA) -> dict | None:
-        ys, xs = np.nonzero(fire_mask)
-        if len(xs) < min_area:
-            return None
-        x, y = int(xs.min()), int(ys.min())
-        w, h = int(xs.max() - x + 1), int(ys.max() - y + 1)
-        contour = np.array([[[x, y]], [[x + w, y]], [[x + w, y + h]], [[x, y + h]]], dtype=np.int32)
-        return {"bbox": (x, y, w, h), "bottom_pt": (x + w / 2.0, float(y + h)), "area": float(len(xs)), "count": 1, "contour": contour}
-
-    class FireTracker:
-        def __init__(self, window: int = DEFAULT_MEDIAN_WINDOW, confirm_frames: int = DEFAULT_CONFIRM_FRAMES):
-            self.window, self.confirm_frames = max(1, int(window)), max(1, int(confirm_frames))
-            self.streak = 0
-            self.history: deque[tuple[float, float]] = deque(maxlen=self.window)
-
-        def configure(self, window: int, confirm_frames: int) -> None:
-            self.window, self.confirm_frames = max(1, int(window)), max(1, int(confirm_frames))
-            self.history = deque(self.history, maxlen=self.window)
-
-        def reset(self) -> None:
-            self.streak = 0
-            self.history.clear()
-
-        def update(self, raw_pt: tuple[float, float] | None) -> tuple[bool, tuple[float, float] | None]:
-            if raw_pt is None:
-                self.reset()
-                return False, None
-            self.history.append(raw_pt)
-            self.streak += 1
-            return self.streak >= self.confirm_frames, raw_pt
-
-try:
-    from pyrovision.control.localize import localize_fire
-    _MOCK_LOCALIZE = False
-except ImportError:
-    _MOCK_LOCALIZE = True
-
-    def localize_fire(bottom_pt, H, camera_xyz_cm) -> dict:
-        return {"x_cm": 25.0, "y_cm": 25.0, "d_floor_cm": 35.0, "d_3d_cm": 69.5}
-
-try:
-    from pyrovision.control.pantilt import compute_pantilt_angles
-    _MOCK_PANTILT = False
-except ImportError:
-    _MOCK_PANTILT = True
-
-    def compute_pantilt_angles(target_xy_cm, pantilt_xyz_cm, limits_deg=None, z_target_cm: float = 0.0) -> dict:
-        return {"pan_deg": 90.0, "tilt_deg": 60.0, "pan_rel_deg": 0.0, "tilt_rel_deg": -30.0, "d_xy_cm": 25.0, "clamped": False}
-
-try:
-    from pyrovision.control.serial_bridge import SerialBridge, list_serial_ports
-    _MOCK_UART = False
-except ImportError:
-    _MOCK_UART = True
-
-    def list_serial_ports() -> list[str]:
-        return ["MOCK-ESP32"]
-
-    class SerialBridge:
-        def __init__(self, **_kwargs):
-            self._connected = False
-            self.port: str | None = None
-            self.last_payload: str | None = None
-
-        @property
-        def connected(self) -> bool:
-            return self._connected
-
-        def connect(self, port: str, baudrate: int | None = None) -> None:
-            self._connected = True
-            self.port = str(port).strip() or "MOCK-ESP32"
-
-        def send(self, pan_deg: float, tilt_deg: float, fire: bool) -> bool:
-            if not self._connected:
-                return False
-            self.last_payload = f"P{float(pan_deg):.1f},T{float(tilt_deg):.1f},F{1 if fire else 0}\n"
-            return True
-
-        def close(self, send_safe: bool = True, pan_home: float = 90.0, tilt_home: float = 90.0) -> None:
-            if self._connected and send_safe:
-                self.last_payload = f"P{float(pan_home):.1f},T{float(tilt_home):.1f},F0\n"
-            self._connected = False
-            self.port = None
 
 # Bảng màu Graphite Dark (nền trung tính than chì + 1 màu nhấn cam PyroVision)
 BG_DEEP = "#0f0f10"
@@ -164,7 +60,6 @@ ACCENT_SOFT = "#fb923c"
 PROBE = "#38bdf8"
 POSITIVE = "#4cc38a"
 WARNING = "#e5a93c"
-BG_WARN_TINT = "#262014"
 NEGATIVE = "#e5484d"
 
 # Màu BGR tương ứng cho lớp phủ OpenCV (cam hổ phách cho khung & lưới sàn)
@@ -323,10 +218,6 @@ class CalibrationApp:
         self._fire_photo: ImageTk.PhotoImage | None = None
         self._closed = False
 
-        self._mock_cv = _MOCK_FIRE_MASK or _MOCK_TRACKER
-        self._mock_geo = _MOCK_LOCALIZE or _MOCK_PANTILT
-        self._mock_uart = _MOCK_UART
-
         self.root = tk.Tk()
         self.root.title("PyroVision — Giám sát & Định vị đám cháy")
         self.root.configure(bg=BG_PAGE)
@@ -374,16 +265,6 @@ class CalibrationApp:
             return "Tắt"
         k = self.morph_ksize | 1
         return f"{k}×{k}"
-
-    def _mock_summary(self) -> list[str]:
-        tags: list[str] = []
-        if self._mock_cv:
-            tags.append("CV")
-        if self._mock_geo:
-            tags.append("GEO")
-        if self._mock_uart:
-            tags.append("UART")
-        return tags
 
     def _hsv_range_text(self) -> str:
         h0, h1 = self.hsv["h_min"], self.hsv["h_max"]
@@ -462,15 +343,6 @@ class CalibrationApp:
         right_hdr = tk.Frame(header, bg=BG_DEEP)
         right_hdr.pack(side="right", padx=(0, 20), fill="y")
 
-        mock_tags = self._mock_summary()
-        if mock_tags:
-            tk.Label(
-                right_hdr,
-                text=f"MÔ PHỎNG: {' · '.join(mock_tags)}",
-                bg=BG_WARN_TINT, fg=WARNING, font=(FONT_MONO, -10, "bold"),
-                padx=8, pady=3, highlightbackground=WARNING, highlightthickness=1,
-            ).pack(side="left", padx=(0, 14), pady=16)
-
         self.status_dot = tk.Canvas(right_hdr, width=10, height=10, bg=BG_DEEP, highlightthickness=0)
         self.status_dot.pack(side="left", padx=(0, 6), pady=23)
         self._status_oval = self.status_dot.create_oval(2, 2, 8, 8, fill=POSITIVE, outline="")
@@ -543,11 +415,7 @@ class CalibrationApp:
         self.uart_dot.pack(side="left", padx=(0, 6))
         self._uart_oval = self.uart_dot.create_oval(2, 2, 8, 8, fill=TEXT_MUTED, outline="")
         tk.Label(
-            self.uart_bar,
-            text="ESP32 · MOCK" if self._mock_uart else "ESP32",
-            bg=BG_CARD,
-            fg=WARNING if self._mock_uart else TEXT_SECONDARY,
-            font=(FONT_UI, -11, "bold"),
+            self.uart_bar, text="ESP32", bg=BG_CARD, fg=TEXT_SECONDARY, font=(FONT_UI, -11, "bold")
         ).pack(side="left", padx=(0, 8))
         self.btn_uart_port = self._make_button(
             self.uart_bar, "Chọn COM ▾", self._pick_uart_port, primary=False, width=104, height=24
@@ -1198,12 +1066,7 @@ class CalibrationApp:
         h1 = tk.Frame(c1, bg=BG_CARD, height=40)
         h1.pack(fill="x")
         h1.pack_propagate(False)
-        tk.Label(h1, text="Giám sát mục tiêu", bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT_UI, -13, "bold")).pack(side="left", padx=(16, 6))
-        if self._mock_geo:
-            tk.Label(
-                h1, text="MOCK", bg=BG_WARN_TINT, fg=WARNING, font=(FONT_MONO, -9, "bold"),
-                padx=5, pady=1, highlightbackground=WARNING, highlightthickness=1,
-            ).pack(side="left")
+        tk.Label(h1, text="Giám sát mục tiêu", bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT_UI, -13, "bold")).pack(side="left", padx=16)
         self.lbl_dash_state = tk.Label(h1, text="AN TOÀN", bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_MONO, -11, "bold"))
         self.lbl_dash_state.pack(side="right", padx=16)
         tk.Frame(c1, bg=BORDER, height=1).pack(fill="x")
@@ -2797,10 +2660,7 @@ class CalibrationApp:
             self._set_status(str(exc), color=NEGATIVE)
             return
         self._refresh_uart_ui()
-        if self._mock_uart:
-            self._set_status(f"Đã kết nối ESP32 mô phỏng ({self.uart_port})", color=WARNING)
-        else:
-            self._set_status(f"Đã kết nối ESP32 qua {self.uart_port} (115200 baud)", color=POSITIVE)
+        self._set_status(f"Đã kết nối ESP32 qua {self.uart_port} (115200 baud)", color=POSITIVE)
 
     def _set_ctrl_mode(self, mode: str) -> None:
         if mode == self.ctrl_mode:
@@ -3102,8 +2962,6 @@ class CalibrationApp:
         self._fire_photo = ImageTk.PhotoImage(Image.fromarray(rgb))
         canvas.create_image(0, 0, image=self._fire_photo, anchor="nw")
         self._draw_tag(canvas, 12, 16, tag_text, border_color=tag_color, fg=TEXT_PRIMARY, dx=0, dy=0, anchor="nw")
-        if self._mock_cv:
-            self._draw_tag(canvas, 12, 42, "MOCK · FEAT 03–04", border_color=WARNING, fg=WARNING, dx=0, dy=0, anchor="nw")
 
         if self.mode == "dashboard" and self.saved_H is not None:
             H_inv = np.linalg.inv(self.saved_H)
