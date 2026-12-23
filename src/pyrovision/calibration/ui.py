@@ -20,11 +20,14 @@ from pyrovision.control import (
     localize_fire,
 )
 from pyrovision.detection import (
+    DEFAULT_CLOSE_KSIZE,
     DEFAULT_CONFIRM_FRAMES,
+    DEFAULT_CORE_V_MIN,
     DEFAULT_HSV,
     DEFAULT_MEDIAN_WINDOW,
     DEFAULT_MIN_AREA,
     DEFAULT_MORPH_KSIZE,
+    DEFAULT_OPEN_KSIZE,
     FireTracker,
     find_fire_target,
     segment_fire,
@@ -192,7 +195,9 @@ class CalibrationApp:
         self.blur_sigma = float(self.cfg.get("blur_sigma", 0.0))
         self.fire_view = "overlay"  # "overlay" | "mask" | "hsv"
         self.hsv: dict[str, int] = {k: int(v) for k, v in {**DEFAULT_HSV, **(self.cfg.get("hsv") or {})}.items()}
-        self.morph_ksize = int(self.cfg.get("morph_ksize", DEFAULT_MORPH_KSIZE))
+        self.morph_ksize = int(self.cfg.get("close_ksize", self.cfg.get("morph_ksize", DEFAULT_CLOSE_KSIZE)))
+        self.open_ksize = int(self.cfg.get("open_ksize", DEFAULT_OPEN_KSIZE))
+        self.core_v_min = int(self.cfg.get("core_v_min", DEFAULT_CORE_V_MIN))
         self.min_area = int(self.cfg.get("min_area", DEFAULT_MIN_AREA))
         self.median_window = int(self.cfg.get("median_window", DEFAULT_MEDIAN_WINDOW))
         self.confirm_frames = int(self.cfg.get("confirm_frames", DEFAULT_CONFIRM_FRAMES))
@@ -263,8 +268,9 @@ class CalibrationApp:
     def _morph_summary_text(self) -> str:
         if self.morph_ksize <= 1:
             return "Tắt"
-        k = self.morph_ksize | 1
-        return f"{k}×{k}"
+        ko = self.open_ksize | 1 if self.open_ksize > 1 else 0
+        kc = self.morph_ksize | 1
+        return f"O{ko}·C{kc}" if ko else f"C{kc}"
 
     def _hsv_range_text(self) -> str:
         h0, h1 = self.hsv["h_min"], self.hsv["h_max"]
@@ -2000,6 +2006,9 @@ class CalibrationApp:
         self.fire_tracker.configure(self.median_window, self.confirm_frames)
         self.cfg["hsv"] = dict(self.hsv)
         self.cfg["morph_ksize"] = int(self.morph_ksize)
+        self.cfg["open_ksize"] = int(self.open_ksize)
+        self.cfg["close_ksize"] = int(self.morph_ksize)
+        self.cfg["core_v_min"] = int(self.core_v_min)
         self.cfg["min_area"] = int(self.min_area)
         self.cfg["median_window"] = int(self.median_window)
         self.cfg["confirm_frames"] = int(self.confirm_frames)
@@ -2013,7 +2022,9 @@ class CalibrationApp:
 
     def _revert_fire(self) -> None:
         self.hsv = {k: int(v) for k, v in {**DEFAULT_HSV, **(self.cfg.get("hsv") or {})}.items()}
-        self.morph_ksize = int(self.cfg.get("morph_ksize", DEFAULT_MORPH_KSIZE))
+        self.morph_ksize = int(self.cfg.get("close_ksize", self.cfg.get("morph_ksize", DEFAULT_CLOSE_KSIZE)))
+        self.open_ksize = int(self.cfg.get("open_ksize", DEFAULT_OPEN_KSIZE))
+        self.core_v_min = int(self.cfg.get("core_v_min", DEFAULT_CORE_V_MIN))
         self.min_area = int(self.cfg.get("min_area", DEFAULT_MIN_AREA))
         self.median_window = int(self.cfg.get("median_window", DEFAULT_MEDIAN_WINDOW))
         self.confirm_frames = int(self.cfg.get("confirm_frames", DEFAULT_CONFIRM_FRAMES))
@@ -2767,7 +2778,17 @@ class CalibrationApp:
 
         prep_cfg = {**self.cfg, "blur_ksize": self.blur_ksize, "blur_sigma": self.blur_sigma}
         blurred = preprocess_frame(self.frame_base, prep_cfg)
-        fire_mask, hsv_mask = segment_fire(blurred, {"hsv": self.hsv, "morph_ksize": self.morph_ksize})
+        fire_cfg = (
+            {"hsv": self.hsv, "morph_ksize": 0}
+            if self.morph_ksize <= 1
+            else {
+                "hsv": self.hsv,
+                "open_ksize": self.open_ksize,
+                "close_ksize": self.morph_ksize,
+                "core_v_min": self.core_v_min,
+            }
+        )
+        fire_mask, hsv_mask = segment_fire(blurred, fire_cfg)
         target = find_fire_target(fire_mask, self.min_area)
         raw_pt = None if target is None else target["bottom_pt"]
 
