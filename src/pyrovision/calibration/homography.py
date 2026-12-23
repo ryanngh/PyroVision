@@ -30,7 +30,7 @@ def compute_homography(img_pts: list, world_pts: list) -> tuple[np.ndarray, floa
 
     src = np.array(img_pts, dtype=np.float64)
     dst = np.array(world_pts, dtype=np.float64)
-    H, _ = cv2.findHomography(src, dst, cv2.RANSAC, 3.0)
+    H, _ = cv2.findHomography(src, dst)
     if H is None:
         raise ValueError("Không tính được Homography (các điểm mốc có thể thẳng hàng).")
 
