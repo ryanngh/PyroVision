@@ -93,6 +93,7 @@ BEV_W, BEV_H = 356, 260
 BEV_PAD = (44, 24, 16, 40)
 BEV_LARGE_W, BEV_LARGE_H = CAM_DISP_W, STAGE_H
 BEV_LARGE_PAD = (68, 38, 28, 56)
+TEAM_IMAGE_PATH = Path(__file__).resolve().parents[1] / "assets" / "team_members.png"
 
 
 def _grid_step(span: float) -> float:
@@ -233,6 +234,7 @@ class CalibrationApp:
         self._bev_photo: ImageTk.PhotoImage | None = None
         self._prep_photo: ImageTk.PhotoImage | None = None
         self._fire_photo: ImageTk.PhotoImage | None = None
+        self._team_photo: ImageTk.PhotoImage | None = None
         self._closed = False
 
         self.root = tk.Tk()
@@ -401,10 +403,11 @@ class CalibrationApp:
         body.pack(fill="both", expand=True, padx=16, pady=16)
 
         # Cột trái: Khung chính (866 × 592)
-        cam_card = tk.Frame(
+        self.cam_card = tk.Frame(
             body, bg=BG_CARD, width=CAM_DISP_W + 2, height=592,
             highlightbackground=BORDER, highlightthickness=1,
         )
+        cam_card = self.cam_card
         cam_card.pack(side="left", fill="y")
         cam_card.pack_propagate(False)
 
@@ -523,7 +526,8 @@ class CalibrationApp:
         self.lbl_fire_pixels.pack(side="right", padx=16)
 
         # Cột phải: Bản đồ tọa độ sàn + Bảng thao tác (360 × 592)
-        side = tk.Frame(body, bg=BG_PAGE, width=360)
+        self.side_col = tk.Frame(body, bg=BG_PAGE, width=360)
+        side = self.side_col
         side.pack(side="right", fill="y")
         side.pack_propagate(False)
 
@@ -593,7 +597,66 @@ class CalibrationApp:
         self._build_preprocess_column(side)
         self._build_fire_column(side)
         self._build_settings_column(side)
+        self._build_team_card(body)
         self._update_bev_hud()
+
+    def _build_team_card(self, parent: tk.Frame) -> None:
+        self.team_card = tk.Frame(
+            parent, bg=BG_CARD,
+            highlightbackground=BORDER, highlightthickness=1,
+        )
+        hdr = tk.Frame(self.team_card, bg=BG_CARD, height=40)
+        hdr.pack(fill="x")
+        hdr.pack_propagate(False)
+        tk.Label(
+            hdr, text="Thành viên nhóm", bg=BG_CARD, fg=TEXT_PRIMARY,
+            font=(FONT_UI, -13, "bold"),
+        ).pack(side="left", padx=16)
+        tk.Frame(self.team_card, bg=BORDER, height=1).pack(fill="x")
+
+        stage = tk.Frame(self.team_card, bg=BG_DEEP)
+        stage.pack(fill="both", expand=True)
+
+        topic_box = tk.Frame(stage, bg=BG_DEEP)
+        topic_box.pack(pady=(22, 16))
+        tk.Label(
+            topic_box, text="ĐỀ TÀI", bg=BG_DEEP, fg=ACCENT,
+            font=(FONT_UI, -11, "bold"),
+        ).pack(pady=(0, 4))
+        tk.Label(
+            topic_box,
+            text="XÂY DỰNG HỆ THỐNG GIÁM SÁT, NHẬN DIỆN VÀ ĐỊNH VỊ ĐÁM CHÁY ỨNG DỤNG THỊ GIÁC MÁY TÍNH",
+            bg=BG_DEEP, fg=TEXT_PRIMARY,
+            font=(FONT_UI, -16, "bold"),
+            justify="center",
+            wraplength=980,
+        ).pack()
+
+        self.lbl_team_image = tk.Label(
+            stage, bg=BG_DEEP, fg=TEXT_MUTED, font=(FONT_UI, -13), bd=0,
+        )
+        self.lbl_team_image.pack(expand=True, pady=(0, 20))
+
+    def _render_team_image(self) -> None:
+        if self._team_photo is not None:
+            return
+        if not TEAM_IMAGE_PATH.exists():
+            self.lbl_team_image.configure(
+                image="", text=f"Không tìm thấy ảnh: {TEAM_IMAGE_PATH.name}"
+            )
+            return
+        with Image.open(TEAM_IMAGE_PATH) as img:
+            rgb = img.convert("RGB")
+            max_w, max_h = 920, 440
+            scale = min(max_w / rgb.width, max_h / rgb.height)
+            new_size = (max(1, round(rgb.width * scale)), max(1, round(rgb.height * scale)))
+            resample = getattr(Image, "Resampling", Image).LANCZOS
+            resized = rgb.resize(new_size, resample)
+        self._team_photo = ImageTk.PhotoImage(resized)
+        self.lbl_team_image.configure(
+            image=self._team_photo, text="", bg="#ffffff",
+            highlightbackground=BORDER_STRONG, highlightthickness=1,
+        )
 
     def _build_nav_rail(self) -> None:
         rail = tk.Frame(self.root, bg=BG_DEEP, width=72)
@@ -625,6 +688,7 @@ class CalibrationApp:
             ("preprocess", "Tiền xử lý"),
             ("fire", "Tách lửa"),
             ("settings", "Cấu hình"),
+            ("team", "Thành viên"),
         ):
             wrap = tk.Frame(rail, bg=BG_DEEP, height=64, cursor="hand2")
             wrap.pack(fill="x", pady=2)
@@ -672,6 +736,13 @@ class CalibrationApp:
                 outline=color, fill="", width=1.6, smooth=True,
             )
             canvas.create_oval(9, 12, 13, 16, outline=color, width=1)
+        elif key == "team":
+            canvas.create_oval(8, 5, 14, 11, outline=color, width=1.5)
+            canvas.create_arc(5, 12, 17, 22, start=0, extent=180, style="arc", outline=color, width=1.5)
+            canvas.create_oval(3, 8, 7, 12, outline=color, width=1.2)
+            canvas.create_arc(1, 13, 9, 21, start=40, extent=140, style="arc", outline=color, width=1.2)
+            canvas.create_oval(15, 8, 19, 12, outline=color, width=1.2)
+            canvas.create_arc(13, 13, 21, 21, start=0, extent=140, style="arc", outline=color, width=1.2)
         else:
             canvas.create_oval(6, 6, 16, 16, outline=color, width=2)
             for x1, y1, x2, y2 in ((11, 2, 11, 5), (11, 17, 11, 20), (2, 11, 5, 11), (17, 11, 20, 11)):
@@ -1633,6 +1704,8 @@ class CalibrationApp:
                 ("H", "Home"),
                 ("Q", "Thoát"),
             ]
+        elif self.mode == "team":
+            items = [("Q", "Thoát")]
         else:
             items = [("Enter", "Áp dụng"), ("Esc", "Thoát")]
 
@@ -1780,7 +1853,7 @@ class CalibrationApp:
 
     def _on_cam_click(self, event, disp_w: int = CAM_DISP_W, disp_h: int = CAM_DISP_H) -> None:
         self.root.focus_set()
-        if self.mode in ("settings", "fire", "dashboard") or self._is_prep_view():
+        if self.mode in ("settings", "fire", "dashboard", "team") or self._is_prep_view():
             return
         fx, fy = self._disp_to_frame(event.x, event.y, disp_w, disp_h)
         if self._is_floor_cal():
@@ -1872,12 +1945,27 @@ class CalibrationApp:
             "preprocess": "Kiểm tra tiền xử lý ảnh",
             "fire": "Phân vùng lửa (HSV & Hình thái học)",
             "settings": "Thông số thiết bị & mặt sàn",
+            "team": "Thành viên nhóm",
         }
         self.lbl_header_section.configure(text=section_titles[mode])
 
         self.cal_seg_outer.place_forget()
         self.prep_seg_outer.place_forget()
         self.fire_seg_outer.place_forget()
+
+        if mode == "team":
+            self.cam_card.pack_forget()
+            self.side_col.pack_forget()
+            self.team_card.pack(fill="both", expand=True)
+            self._render_team_image()
+            self._render_keycaps()
+            return
+
+        self.team_card.pack_forget()
+        if not self.cam_card.winfo_manager():
+            self.cam_card.pack(side="left", fill="y")
+        if not self.side_col.winfo_manager():
+            self.side_col.pack(side="right", fill="y")
         if mode == "calibrate":
             self.cal_seg_outer.place(relx=0.5, rely=0.5, anchor="center")
             self._refresh_cal_seg()
@@ -3085,6 +3173,9 @@ class CalibrationApp:
 
         # Luôn chạy pipeline trên mọi tab để không rớt tracking & heartbeat ESP32
         self._last_pipeline = self._step_pipeline()
+
+        if self.mode == "team":
+            return
 
         if self._is_prep_view():
             self._render_preprocess_canvas()
