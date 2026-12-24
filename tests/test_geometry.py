@@ -10,7 +10,20 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from pyrovision.calibration import build_rect_world_pts, compute_homography
-from pyrovision.config import load_config
+from pyrovision.config import (
+    CAMERA_Y_OFFSET_CM,
+    CAMERA_Z_CM,
+    PANTILT_Z_CM,
+    derive_camera_xyz_cm,
+    derive_pantilt_xyz_cm,
+    get_camera_xyz_cm,
+    get_camera_z_cm,
+    get_pantilt_xy_cm,
+    get_pantilt_xyz_cm,
+    get_pantilt_z_cm,
+    load_config,
+    set_pantilt_xy_cm,
+)
 from pyrovision.control import (
     DEFAULT_PANTILT_LIMITS,
     clamp_angle,
@@ -156,17 +169,72 @@ def test_pantilt() -> None:
     )
 
 
+def test_derived_camera_config() -> None:
+    cfg = load_config()
+    assert "pantilt_xy_cm" in cfg
+    assert "pantilt_xyz_cm" not in cfg
+    assert "camera_xyz_cm" not in cfg
+    assert "camera_z_cm" not in cfg
+    assert "device_xy_cm" not in cfg
+    assert "pantilt_z_cm" not in cfg
+
+    pt_xy = get_pantilt_xy_cm(cfg)
+    pt_xyz = get_pantilt_xyz_cm(cfg)
+    cam_xyz = get_camera_xyz_cm(cfg)
+    assert pt_xyz == derive_pantilt_xyz_cm(pt_xy) == (pt_xy[0], pt_xy[1], PANTILT_Z_CM)
+    assert cam_xyz == derive_camera_xyz_cm(pt_xy) == (pt_xy[0], pt_xy[1] - 5.0, CAMERA_Z_CM)
+    assert CAMERA_Y_OFFSET_CM == -5.0
+    assert get_pantilt_z_cm(cfg) == PANTILT_Z_CM == 10.0
+    assert get_camera_z_cm(cfg) == CAMERA_Z_CM == 18.0
+    assert cam_xyz[0] == pt_xyz[0]
+    assert math.isclose(cam_xyz[1], pt_xyz[1] - 5.0, abs_tol=1e-9)
+
+    # Tương thích ngược với config cũ: lấy X, Y từ Pan-Tilt, suy ra Camera (X, Y-5, 18), Z cố định
+    legacy = {"camera_xyz_cm": [12.0, -48.0, 99.0], "pantilt_xyz_cm": [25.0, -24.0, 50.0]}
+    assert get_pantilt_xyz_cm(legacy) == (25.0, -24.0, 10.0)
+    assert get_camera_xyz_cm(legacy) == (25.0, -29.0, 18.0)
+
+    # set_pantilt_xy_cm chỉ lưu (X, Y) của Pan-Tilt và dọn key thừa
+    set_pantilt_xy_cm(legacy, (15.0, -20.0))
+    assert legacy == {"pantilt_xy_cm": [15.0, -20.0]}
+    assert get_pantilt_xyz_cm(legacy) == (15.0, -20.0, 10.0)
+    assert get_camera_xyz_cm(legacy) == (15.0, -25.0, 18.0)
+
+    _assert_raises(ValueError, set_pantilt_xy_cm, {}, (10.0,))
+    _assert_raises(ValueError, set_pantilt_xy_cm, {}, (10.0, -5.0, 10.0))
+    _assert_raises(ValueError, set_pantilt_xy_cm, {}, (float("nan"), 0.0))
+    _assert_raises(ValueError, set_pantilt_xy_cm, {}, (True, 0.0))
+
+
 def test_config_and_ui_integration() -> None:
     cfg = load_config()
     H = np.array(cfg["homography"], dtype=np.float64)
     img_pts = cfg["img_pts_px"]
-    loc = localize_fire(img_pts[2], H, cfg["camera_xyz_cm"])
+    pt_xyz = get_pantilt_xyz_cm(cfg)
+    cam_xyz = get_camera_xyz_cm(cfg)
+    assert cam_xyz[0] == pt_xyz[0]
+    assert math.isclose(cam_xyz[1], pt_xyz[1] - 5.0, abs_tol=1e-9)
+    assert pt_xyz[2] == 10.0 and cam_xyz[2] == 18.0
+
+    loc = localize_fire(img_pts[2], H, cam_xyz)
     assert math.isclose(loc["x_cm"], float(cfg["world_pts_cm"][2][0]), abs_tol=0.5)
     assert math.isclose(loc["y_cm"], float(cfg["world_pts_cm"][2][1]), abs_tol=0.5)
+    assert math.isclose(
+        loc["d_floor_cm"],
+        math.hypot(loc["x_cm"] - pt_xyz[0], loc["y_cm"] - (pt_xyz[1] - 5.0)),
+        abs_tol=1e-6,
+    )
+    assert math.isclose(loc["d_3d_cm"], math.hypot(loc["d_floor_cm"], 18.0), abs_tol=1e-6)
+
     ang = compute_pantilt_angles(
         (loc["x_cm"], loc["y_cm"]),
-        cfg["pantilt_xyz_cm"],
+        pt_xyz,
         cfg["pantilt_limits_deg"],
+    )
+    assert math.isclose(
+        ang["d_xy_cm"],
+        math.hypot(loc["x_cm"] - pt_xyz[0], loc["y_cm"] - pt_xyz[1]),
+        abs_tol=1e-6,
     )
     assert 0.0 <= ang["pan_deg"] <= 180.0 and 0.0 <= ang["tilt_deg"] <= 180.0
 
@@ -179,6 +247,7 @@ def test_config_and_ui_integration() -> None:
 def test_geometry() -> None:
     test_localize()
     test_pantilt()
+    test_derived_camera_config()
     test_config_and_ui_integration()
     print("Geometry tests PASSED.")
 
