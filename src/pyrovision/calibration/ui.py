@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -12,7 +13,18 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from pyrovision.camera import preprocess_frame, resize_frame
-from pyrovision.config import DEFAULT_CONFIG, load_config, save_config
+from pyrovision.config import (
+    CAMERA_Y_OFFSET_CM,
+    CAMERA_Z_CM,
+    DEFAULT_CONFIG,
+    PANTILT_Z_CM,
+    get_camera_xyz_cm,
+    get_pantilt_xy_cm,
+    get_pantilt_xyz_cm,
+    load_config,
+    save_config,
+    set_pantilt_xy_cm,
+)
 from pyrovision.control import (
     SerialBridge,
     compute_pantilt_angles,
@@ -1211,6 +1223,19 @@ class CalibrationApp:
         ent.bind("<FocusOut>", lambda _e: wrap.configure(highlightbackground=BORDER_STRONG))
         return wrap, ent
 
+    def _make_readonly_field(self, parent: tk.Widget, width: int = 72, height: int = 28) -> tuple[tk.Frame, tk.Label]:
+        wrap = tk.Frame(
+            parent, bg=BG_SUB, width=width, height=height,
+            highlightbackground=BORDER, highlightthickness=1,
+        )
+        wrap.pack_propagate(False)
+        lbl = tk.Label(
+            wrap, text="—", bg=BG_SUB, fg=TEXT_MUTED,
+            anchor="e", font=(FONT_MONO, -12),
+        )
+        lbl.pack(fill="both", expand=True, padx=8, pady=4)
+        return wrap, lbl
+
     def _build_settings_column(self, parent: tk.Widget) -> None:
         self.side_settings = tk.Frame(parent, bg=BG_PAGE, width=360, height=592)
         self.side_settings.pack_propagate(False)
@@ -1293,7 +1318,7 @@ class CalibrationApp:
             ey.bind("<Return>", lambda _e: self._apply_settings())
             self.ent_world_pts.append((ex, ey))
 
-        # Thẻ 2: Vị trí thiết bị Camera & Pan-Tilt (360 × 256)
+        # Thẻ 2: Vị trí thiết bị Pan-Tilt (nhập trực tiếp) -> suy ra X, Y của Camera (360 × 256)
         card_dev = tk.Frame(
             self.side_settings, bg=BG_CARD, width=360, height=256,
             highlightbackground=BORDER, highlightthickness=1,
@@ -1309,7 +1334,7 @@ class CalibrationApp:
             font=(FONT_UI, -13, "bold"),
         ).pack(side="left", padx=16)
         tk.Label(
-            hdr2, text="X · Y · h (cm)", bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_MONO, -11)
+            hdr2, text="X · Y · Z (cm)", bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_MONO, -11)
         ).pack(side="right", padx=16)
         tk.Frame(card_dev, bg=BORDER, height=1).pack(fill="x")
 
@@ -1319,30 +1344,57 @@ class CalibrationApp:
         dev_hdr = tk.Frame(body2, bg=BG_CARD, height=18)
         dev_hdr.pack(fill="x", pady=(0, 4))
         dev_hdr.pack_propagate(False)
-        for text, pad_l in (("Cao h", 8), ("Sâu Y", 8), ("Ngang X", 0)):
+        for text, pad_l in (("Cao Z", 8), ("Sâu Y", 8), ("Ngang X", 0)):
             cell = tk.Frame(dev_hdr, bg=BG_CARD, width=72, height=18)
             cell.pack(side="right", padx=(pad_l, 0))
             cell.pack_propagate(False)
-            tk.Label(cell, text=text, bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_MONO, -11), anchor="e").pack(fill="both", expand=True, padx=(0, 8))
+            tk.Label(
+                cell, text=text, bg=BG_CARD, fg=TEXT_MUTED,
+                font=(FONT_MONO, -11), anchor="e",
+            ).pack(fill="both", expand=True, padx=(0, 8))
 
-        self.ent_cam_xyz: list[tk.Entry] = []
-        self.ent_pt_xyz: list[tk.Entry] = []
-        for label, target in (("Camera", self.ent_cam_xyz), ("Pan-Tilt", self.ent_pt_xyz)):
-            drow = tk.Frame(body2, bg=BG_CARD, height=32)
-            drow.pack(fill="x", pady=4)
-            drow.pack_propagate(False)
-            tk.Label(drow, text=label, bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT_UI, -12), anchor="w").pack(side="left")
-            entries = []
-            for idx in range(3):
-                eb, ent = self._make_entry(drow, width=72, height=28)
-                eb.pack(side="right", padx=(8 if idx < 2 else 0, 0))
-                ent.bind("<Return>", lambda _e: self._apply_settings())
-                entries.append(ent)
-            target.extend(reversed(entries))
+        # Hàng Pan-Tilt: chỉ nhập X, Y; Cao Z khóa cứng theo hằng số ban đầu
+        pt_row = tk.Frame(body2, bg=BG_CARD, height=32)
+        pt_row.pack(fill="x", pady=4)
+        pt_row.pack_propagate(False)
+        tk.Label(
+            pt_row, text="Pan-Tilt", bg=BG_CARD, fg=TEXT_PRIMARY,
+            font=(FONT_UI, -12), anchor="w",
+        ).pack(side="left")
+        pt_z_box, self.lbl_pt_z = self._make_readonly_field(pt_row, width=72, height=28)
+        pt_z_box.pack(side="right", padx=(8, 0))
+        self.lbl_pt_z.configure(text=_fmt_input(PANTILT_Z_CM))
+        pt_y_box, self.ent_pt_y = self._make_entry(pt_row, width=72, height=28)
+        pt_y_box.pack(side="right", padx=(8, 0))
+        pt_x_box, self.ent_pt_x = self._make_entry(pt_row, width=72, height=28)
+        pt_x_box.pack(side="right")
+
+        # Hàng Camera: suy ra hoàn toàn từ Pan-Tilt (X = X_pt, Y = Y_pt - 5, Z cố định)
+        cam_row = tk.Frame(body2, bg=BG_CARD, height=32)
+        cam_row.pack(fill="x", pady=4)
+        cam_row.pack_propagate(False)
+        tk.Label(
+            cam_row, text="Camera", bg=BG_CARD, fg=TEXT_PRIMARY,
+            font=(FONT_UI, -12), anchor="w",
+        ).pack(side="left")
+        cam_z_box, self.lbl_cam_z = self._make_readonly_field(cam_row, width=72, height=28)
+        cam_z_box.pack(side="right", padx=(8, 0))
+        self.lbl_cam_z.configure(text=_fmt_input(CAMERA_Z_CM))
+        cam_y_box, self.lbl_cam_y = self._make_readonly_field(cam_row, width=72, height=28)
+        cam_y_box.pack(side="right", padx=(8, 0))
+        cam_x_box, self.lbl_cam_x = self._make_readonly_field(cam_row, width=72, height=28)
+        cam_x_box.pack(side="right")
+
+        for ent in (self.ent_pt_x, self.ent_pt_y):
+            ent.bind("<KeyRelease>", lambda _e: self._sync_camera_from_pantilt())
+            ent.bind("<Return>", lambda _e: self._apply_settings())
 
         tk.Label(
             body2,
-            text="Đo theo gốc O tại P1 · Nhập Y âm nếu đặt trước cạnh P1–P2",
+            text=(
+                f"Camera tự suy ra: X = Xₚ, Y = Yₚ − {_fmt_input(abs(CAMERA_Y_OFFSET_CM))} · "
+                f"Z cố định ({_fmt_input(PANTILT_Z_CM)} / {_fmt_input(CAMERA_Z_CM)} cm)"
+            ),
             bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_UI, -11),
             wraplength=324, justify="left", anchor="w",
         ).pack(fill="x", pady=(10, 0))
@@ -1360,6 +1412,19 @@ class CalibrationApp:
         ent.delete(0, "end")
         ent.insert(0, _fmt_input(val))
 
+    def _sync_camera_from_pantilt(self) -> None:
+        for src, dst, offset in (
+            (self.ent_pt_x, self.lbl_cam_x, 0.0),
+            (self.ent_pt_y, self.lbl_cam_y, CAMERA_Y_OFFSET_CM),
+        ):
+            raw = src.get().strip().replace(",", ".")
+            try:
+                val = float(raw)
+                txt = _fmt_input(val + offset) if math.isfinite(val) else "—"
+            except ValueError:
+                txt = "—"
+            dst.configure(text=txt)
+
     def _load_settings_inputs(self) -> None:
         wpts = np.array(self.world_pts, dtype=np.float64)
         x0, y0 = float(wpts[:, 0].min()), float(wpts[:, 1].min())
@@ -1372,12 +1437,12 @@ class CalibrationApp:
         for (ex, ey), (wx, wy) in zip(self.ent_world_pts, self.world_pts):
             self._set_entry_val(ex, wx)
             self._set_entry_val(ey, wy)
-        cam_xyz = self.cfg.get("camera_xyz_cm", [25.0, 0.0, 60.0])
-        pt_xyz = self.cfg.get("pantilt_xyz_cm", [25.0, 20.0, 40.0])
-        for ent, val in zip(self.ent_cam_xyz, cam_xyz):
-            self._set_entry_val(ent, float(val))
-        for ent, val in zip(self.ent_pt_xyz, pt_xyz):
-            self._set_entry_val(ent, float(val))
+        pt_x, pt_y = get_pantilt_xy_cm(self.cfg)
+        self._set_entry_val(self.ent_pt_x, pt_x)
+        self._set_entry_val(self.ent_pt_y, pt_y)
+        self.lbl_pt_z.configure(text=_fmt_input(PANTILT_Z_CM))
+        self.lbl_cam_z.configure(text=_fmt_input(CAMERA_Z_CM))
+        self._sync_camera_from_pantilt()
 
     def _sync_rect_to_pts(self) -> None:
         try:
@@ -1395,9 +1460,12 @@ class CalibrationApp:
     def _parse_float(self, ent: tk.Entry, name: str) -> float:
         raw = ent.get().strip().replace(",", ".")
         try:
-            return float(raw)
+            val = float(raw)
         except ValueError as exc:
             raise ValueError(f"Giá trị '{name}' không hợp lệ.") from exc
+        if not math.isfinite(val):
+            raise ValueError(f"Giá trị '{name}' phải là số hữu hạn.")
+        return val
 
     def _apply_settings(self) -> None:
         try:
@@ -1407,16 +1475,10 @@ class CalibrationApp:
             ]
             if _polygon_area(new_world) < 1.0:
                 raise ValueError("4 điểm mốc không tạo thành hình chữ nhật/tứ giác hợp lệ.")
-            new_cam = [
-                self._parse_float(self.ent_cam_xyz[0], "Camera X"),
-                self._parse_float(self.ent_cam_xyz[1], "Camera Y"),
-                self._parse_float(self.ent_cam_xyz[2], "Camera h"),
-            ]
-            new_pt = [
-                self._parse_float(self.ent_pt_xyz[0], "Pan-Tilt X"),
-                self._parse_float(self.ent_pt_xyz[1], "Pan-Tilt Y"),
-                self._parse_float(self.ent_pt_xyz[2], "Pan-Tilt h"),
-            ]
+            new_pt_xy = (
+                self._parse_float(self.ent_pt_x, "Pan-Tilt X"),
+                self._parse_float(self.ent_pt_y, "Pan-Tilt Y"),
+            )
         except ValueError as exc:
             self._set_status(str(exc), color=NEGATIVE)
             return
@@ -1432,8 +1494,7 @@ class CalibrationApp:
 
         self.world_pts = new_world
         self.cfg["world_pts_cm"] = new_world
-        self.cfg["camera_xyz_cm"] = new_cam
-        self.cfg["pantilt_xyz_cm"] = new_pt
+        set_pantilt_xy_cm(self.cfg, new_pt_xy)
         if recomputed_H is not None:
             self.saved_H = recomputed_H
             self.cfg["homography"] = recomputed_H.tolist()
@@ -2806,18 +2867,21 @@ class CalibrationApp:
         if stable_pt is not None and self.saved_H is not None:
             try:
                 loc = localize_fire(
-                    stable_pt, self.saved_H, self.cfg.get("camera_xyz_cm", [0.0, 0.0, 0.0])
+                    stable_pt, self.saved_H, get_camera_xyz_cm(self.cfg)
                 )
             except ValueError:
                 loc = None
 
         ang = None
         if loc is not None:
-            ang = compute_pantilt_angles(
-                (loc["x_cm"], loc["y_cm"]),
-                self.cfg.get("pantilt_xyz_cm", [0.0, 0.0, 0.0]),
-                self.cfg.get("pantilt_limits_deg"),
-            )
+            try:
+                ang = compute_pantilt_angles(
+                    (loc["x_cm"], loc["y_cm"]),
+                    get_pantilt_xyz_cm(self.cfg),
+                    self.cfg.get("pantilt_limits_deg"),
+                )
+            except ValueError:
+                ang = None
 
         if self.ctrl_mode == "manual":
             cmd_pan, cmd_tilt, cmd_fire = float(self.manual_pan), float(self.manual_tilt), self.manual_pump

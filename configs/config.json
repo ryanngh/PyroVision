@@ -4,15 +4,9 @@
     1024,
     576
   ],
-  "camera_xyz_cm": [
+  "pantilt_xy_cm": [
     25.0,
-    -48.0,
-    18.0
-  ],
-  "pantilt_xyz_cm": [
-    25.0,
-    -24.0,
-    10.0
+    -24.0
   ],
   "pantilt_limits_deg": {
     "pan": [
